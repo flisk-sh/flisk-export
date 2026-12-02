@@ -521,19 +521,41 @@ describe("flisk-export render", () => {
       ...backendServiceFiles("services/indirect", 4023, {
         scripts: { serve: "bun run dist/index.js", start: "npm run serve" },
       }),
+      ...backendServiceFiles("services/nested-hook", 4024, {
+        scripts: {
+          start: "npm run serve",
+          preserve: "bun run migrate.ts",
+          serve: "node server.js",
+        },
+      }),
+      ...backendServiceFiles("services/cyclic-hook", 4025, {
+        scripts: {
+          start: "npm run serve",
+          preserve: "npm run serve",
+          postserve: "bun run cleanup.ts",
+          serve: "node server.js",
+        },
+      }),
     });
     const result = await run(["render"], root);
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
     const yaml = fs.readFileSync(path.join(root, "render.yaml"), "utf-8");
-    for (const name of ["chained", "prestart", "buildhook", "indirect"]) {
+    for (const name of [
+      "chained",
+      "prestart",
+      "buildhook",
+      "indirect",
+      "nested-hook",
+      "cyclic-hook",
+    ]) {
       expect(yaml).toContain(`    name: "${name}"`);
     }
-    expect(yaml.match(/startCommand: "bun run start"/g)).toHaveLength(4);
-    expect(yaml.match(/key: BUN_VERSION/g)).toHaveLength(4);
+    expect(yaml.match(/startCommand: "bun run start"/g)).toHaveLength(6);
+    expect(yaml.match(/key: BUN_VERSION/g)).toHaveLength(6);
   });
 
-  it("preserves explicit npm configurations and warns on runtime mismatch including --dry-run", async () => {
+  it("preserves explicit npm configurations and warns only when Bun is not provisioned", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-npm-warn-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
@@ -548,44 +570,59 @@ describe("flisk-export render", () => {
         { "package-lock.json": "{}" },
       ),
       ...backendServiceFiles(
-        "services/npm-valid",
+        "services/npm-shrinkwrap",
         4032,
-        { packageManager: "npm@10.9.0", scripts: { start: "node server.js" } },
+        { scripts: { start: "bun run dist/index.js" } },
+        { "npm-shrinkwrap.json": "{}" },
+      ),
+      ...backendServiceFiles("services/npm-engines", 4033, {
+        engines: { npm: ">=10.0.0" },
+        scripts: { start: "bun run dist/index.js" },
+      }),
+      ...backendServiceFiles(
+        "services/npm-with-bunlock",
+        4034,
+        { packageManager: "npm@10.9.0", scripts: { start: "bun run dist/index.js" } },
         { "bun.lock": "" },
       ),
-      ...backendServiceFiles("services/deno-app", 4033, {
+      ...backendServiceFiles(
+        "services/npm-with-bunver",
+        4035,
+        { packageManager: "npm@10.9.0", scripts: { start: "bun run dist/index.js" } },
+        { ".bun-version": "1.3.0\n" },
+      ),
+      ...backendServiceFiles("services/deno-app", 4036, {
         scripts: { start: "deno run --allow-net src/main.ts" },
       }),
     });
 
     const dry = await run(["render", "--dry-run"], root);
     expect(dry.status).toBe(0);
-    expectRenderBlock(dry.stdout, {
-      name: "npm-pkgmgr",
-      rootDir: "services/npm-pkgmgr",
-      buildCommand: "npm install && npm run build",
-      startCommand: "npm start",
-    });
-    expectRenderBlock(dry.stdout, {
-      name: "npm-lock",
-      rootDir: "services/npm-lock",
-      buildCommand: "npm install",
-      startCommand: "npm start",
-    });
-    expectRenderBlock(dry.stdout, {
-      name: "npm-valid",
-      rootDir: "services/npm-valid",
-      buildCommand: "npm install",
-      startCommand: "npm start",
-    });
+    for (const [name, buildCommand] of [
+      ["npm-pkgmgr", "npm install && npm run build"],
+      ["npm-lock", "npm install"],
+      ["npm-shrinkwrap", "npm install"],
+      ["npm-engines", "npm install"],
+      ["npm-with-bunlock", "npm install"],
+      ["npm-with-bunver", "npm install"],
+    ]) {
+      expectRenderBlock(dry.stdout, {
+        name,
+        rootDir: `services/${name}`,
+        buildCommand,
+        startCommand: "npm start",
+      });
+    }
     expect(dry.stdout).not.toContain("BUN_VERSION");
-    expect(dry.stderr).toContain('Warning: npm-pkgmgr: build/start scripts invoke "bun"');
-    expect(dry.stderr).toContain('Warning: npm-lock: build/start scripts invoke "bun"');
+    for (const name of ["npm-pkgmgr", "npm-lock", "npm-shrinkwrap", "npm-engines"]) {
+      expect(dry.stderr).toContain(`Warning: ${name}: build/start scripts invoke "bun"`);
+    }
     expect(dry.stderr).toContain('Warning: deno-app: build/start scripts invoke "deno"');
-    expect(dry.stderr).not.toContain("npm-valid");
+    expect(dry.stderr).not.toContain("npm-with-bunlock");
+    expect(dry.stderr).not.toContain("npm-with-bunver");
   });
 
-  it("avoids false positives on dev/test scripts, bundle flags, quoted args, and unexecuted prebuild", async () => {
+  it("avoids false positives on dev/test scripts, bundle flags, quoted args, command -v, and unexecuted prebuild", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-no-fp-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
@@ -600,6 +637,12 @@ describe("flisk-export render", () => {
       }),
       ...backendServiceFiles("services/no-build-hook", 4041, {
         scripts: { prebuild: "bun run scripts/gen.ts", start: "node dist/index.js" },
+      }),
+      ...backendServiceFiles("services/command-lookup", 4042, {
+        scripts: {
+          start:
+            "command -v bun >/dev/null || true; command -V bun >/dev/null || true; node dist/index.js",
+        },
       }),
     });
     const result = await run(["render"], root);

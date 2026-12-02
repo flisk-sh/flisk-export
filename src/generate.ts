@@ -194,8 +194,6 @@ export function assertUniqueDeployNames(resources: readonly Resource[]): void {
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_WRAPPERS = new Set(["command", "cross-env", "env", "exec", "nohup", "time"]);
 const DOUBLE_DASH_WRAPPERS = new Set(["dotenv", "dotenvx"]);
-const START_LIFECYCLE_SCRIPTS = ["prestart", "start", "poststart"] as const;
-const BUILD_LIFECYCLE_SCRIPTS = ["prebuild", "build", "postbuild"] as const;
 
 function splitShellSegments(script: string): string[][] {
   const segments: string[][] = [];
@@ -278,8 +276,22 @@ function commandOfSegment(
     }
     const base = token.split(/[\\/]/).pop()?.toLowerCase() ?? "";
     if (SHELL_WRAPPERS.has(base)) {
-      i++;
-      while (i < tokens.length && tokens[i].startsWith("-")) i++;
+      let j = i + 1;
+      let isLookupOnly = false;
+      while (j < tokens.length && tokens[j].startsWith("-")) {
+        if (tokens[j] === "--") {
+          j++;
+          break;
+        }
+        if (base === "command" && /^-[a-zA-Z]*[vV]/.test(tokens[j])) {
+          isLookupOnly = true;
+        }
+        j++;
+      }
+      if (isLookupOnly) {
+        return { command: base, args: tokens.slice(i + 1) };
+      }
+      i = j;
       continue;
     }
     if (DOUBLE_DASH_WRAPPERS.has(base)) {
@@ -309,21 +321,33 @@ function collectScriptCommands(
     const parsed = commandOfSegment(segment);
     if (!parsed) continue;
     commands.push(parsed.command);
-    if ((parsed.command === "npm" || parsed.command === "bun") && parsed.args[0] === "run") {
+    if (
+      (parsed.command === "npm" || parsed.command === "bun") &&
+      (parsed.args[0] === "run" || parsed.args[0] === "run-script")
+    ) {
       const target = parsed.args.slice(1).find((arg) => !arg.startsWith("-"));
-      if (target) collectScriptCommands(scripts, target, commands, visited);
+      if (target) collectScriptWithHooks(scripts, target, commands, visited);
     }
   }
 }
 
+function collectScriptWithHooks(
+  scripts: Record<string, unknown>,
+  scriptName: string,
+  commands: string[],
+  visited: Set<string>,
+): void {
+  if (typeof scripts[scriptName] !== "string") return;
+  collectScriptCommands(scripts, `pre${scriptName}`, commands, visited);
+  collectScriptCommands(scripts, scriptName, commands, visited);
+  collectScriptCommands(scripts, `post${scriptName}`, commands, visited);
+}
+
 function executedLifecycleCommands(pkg: PackageJson, hasBuild: boolean): string[] {
-  const names: string[] = [...START_LIFECYCLE_SCRIPTS];
-  if (hasBuild) names.push(...BUILD_LIFECYCLE_SCRIPTS);
   const commands: string[] = [];
   const visited = new Set<string>();
-  for (const name of names) {
-    collectScriptCommands(pkg.scripts, name, commands, visited);
-  }
+  collectScriptWithHooks(pkg.scripts, "start", commands, visited);
+  if (hasBuild) collectScriptWithHooks(pkg.scripts, "build", commands, visited);
   return commands;
 }
 
@@ -358,19 +382,32 @@ function selectPackageManager(
   return "npm";
 }
 
+function hasBunProvisionedOnRender(
+  repoRoot: string,
+  resourceDir: string,
+  bunVersion: string | null,
+): boolean {
+  return (
+    bunVersion !== null ||
+    hasBunLockfile(resourceDir) ||
+    existsSync(join(resourceDir, ".bun-version")) ||
+    existsSync(join(repoRoot, ".bun-version"))
+  );
+}
+
 function runtimeMismatchWarnings(
   resourceName: string,
   invokedCommands: readonly string[],
-  bunVersion: string | null,
+  bunProvisioned: boolean,
 ): string[] {
   const unique = [...new Set(invokedCommands)];
   const warnings: string[] = [];
-  if (bunVersion === null) {
+  if (!bunProvisioned) {
     const bunCmds = unique.filter((cmd) => cmd === "bun" || cmd === "bunx");
     if (bunCmds.length > 0) {
       const list = bunCmds.map((cmd) => `"${cmd}"`).join(", ");
       warnings.push(
-        `${resourceName}: build/start scripts invoke ${list} while render.yaml uses npm on runtime: node without BUN_VERSION. Add bun.lock/bun.lockb, set packageManager to "bun", or use Node commands.`,
+        `${resourceName}: build/start scripts invoke ${list} while render.yaml uses runtime: node without BUN_VERSION, .bun-version, or bun.lock/bun.lockb. Add one of those, or switch the script to Node.`,
       );
     }
   }
@@ -440,7 +477,8 @@ function renderService(repoRoot: string, resource: Resource, warnings: string[])
           : hasBuild
             ? "npm install && npm run build"
             : "npm install";
-      warnings.push(...runtimeMismatchWarnings(resource.name, invokedCommands, bunVersion));
+      const bunProvisioned = hasBunProvisionedOnRender(repoRoot, resource.path, bunVersion);
+      warnings.push(...runtimeMismatchWarnings(resource.name, invokedCommands, bunProvisioned));
       lines.push(
         "    runtime: node",
         `    rootDir: ${quote(relPath(repoRoot, resource.path) || ".")}`,
