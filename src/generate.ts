@@ -46,11 +46,12 @@ const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]
 
 /** A name Render and Cloudflare both accept: lowercase letters, digits and dashes. */
 export function deployName(name: string): string {
-  const cleaned = name
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned || "service";
+  const dashed = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+  let start = 0;
+  while (start < dashed.length && dashed[start] === "-") start++;
+  let end = dashed.length;
+  while (end > start && dashed[end - 1] === "-") end--;
+  return dashed.slice(start, end) || "service";
 }
 
 function envKeys(resource: Resource): string[] {

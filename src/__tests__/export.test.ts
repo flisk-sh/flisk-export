@@ -17,6 +17,51 @@ function writeFiles(root: string, files: Record<string, string>): void {
   }
 }
 
+function backendServiceFiles(
+  rel: string,
+  port: number,
+  pkg: Record<string, unknown>,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  const name = path.basename(rel);
+  const files: Record<string, string> = {
+    [`${rel}/service.json`]: service({ appName: name, appType: "backend", port }),
+    [`${rel}/package.json`]: JSON.stringify(pkg),
+  };
+  for (const [file, content] of Object.entries(extra)) files[`${rel}/${file}`] = content;
+  return files;
+}
+
+function expectRenderBlock(
+  output: string,
+  opts: {
+    name: string;
+    rootDir: string;
+    buildCommand: string;
+    startCommand: string;
+    bunVersion?: string;
+    port?: number;
+  },
+): void {
+  const lines = [
+    `    name: "${opts.name}"`,
+    "    runtime: node",
+    `    rootDir: "${opts.rootDir}"`,
+    `    buildCommand: "${opts.buildCommand}"`,
+    `    startCommand: "${opts.startCommand}"`,
+  ];
+  if (opts.bunVersion !== undefined || opts.port !== undefined) {
+    lines.push('    healthCheckPath: "/health"', "    envVars:");
+    if (opts.bunVersion !== undefined) {
+      lines.push("      - key: BUN_VERSION", `        value: "${opts.bunVersion}"`);
+    }
+    if (opts.port !== undefined) {
+      lines.push("      - key: PORT", `        value: "${opts.port}"`);
+    }
+  }
+  expect(output).toContain(lines.join("\n"));
+}
+
 function service(config: Record<string, unknown>): string {
   return JSON.stringify(config);
 }
@@ -373,180 +418,108 @@ describe("flisk-export render", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-bun-ver-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
-      "services/pkgmgr/service.json": service({
-        appName: "pkgmgr",
-        appType: "backend",
-        port: 4001,
-      }),
-      "services/pkgmgr/package.json": JSON.stringify({
+      ...backendServiceFiles("services/pkgmgr", 4001, {
         packageManager: "bun@1.2.4",
         scripts: { start: "bun run src/index.ts" },
       }),
-      "services/engine/service.json": service({
-        appName: "engine",
-        appType: "backend",
-        port: 4002,
-      }),
-      "services/engine/package.json": JSON.stringify({
+      ...backendServiceFiles("services/engine", 4002, {
         engines: { bun: ">=1.1.0" },
         scripts: { start: "bun run src/index.ts" },
       }),
-      "services/locked/service.json": service({
-        appName: "locked",
-        appType: "backend",
-        port: 4003,
-      }),
-      "services/locked/package.json": JSON.stringify({
-        scripts: { start: "node server.js" },
-      }),
-      "services/locked/bun.lock": "",
+      ...backendServiceFiles(
+        "services/locked",
+        4003,
+        { scripts: { start: "node server.js" } },
+        { "bun.lock": "" },
+      ),
     });
     const result = await run(["render"], root);
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
     const yaml = fs.readFileSync(path.join(root, "render.yaml"), "utf-8");
-    expect(yaml).toContain(
-      [
-        '    name: "pkgmgr"',
-        "    runtime: node",
-        '    rootDir: "services/pkgmgr"',
-        '    buildCommand: "bun install"',
-        '    startCommand: "bun run start"',
-        '    healthCheckPath: "/health"',
-        "    envVars:",
-        "      - key: BUN_VERSION",
-        '        value: "1.2.4"',
-        "      - key: PORT",
-        '        value: "4001"',
-      ].join("\n"),
-    );
-    expect(yaml).toContain(
-      [
-        '    name: "engine"',
-        "    runtime: node",
-        '    rootDir: "services/engine"',
-        '    buildCommand: "bun install"',
-        '    startCommand: "bun run start"',
-        '    healthCheckPath: "/health"',
-        "    envVars:",
-        "      - key: BUN_VERSION",
-        '        value: "1.1.0"',
-        "      - key: PORT",
-        '        value: "4002"',
-      ].join("\n"),
-    );
-    expect(yaml).toContain(
-      [
-        '    name: "locked"',
-        "    runtime: node",
-        '    rootDir: "services/locked"',
-        '    buildCommand: "bun install --frozen-lockfile"',
-        '    startCommand: "bun run start"',
-        '    healthCheckPath: "/health"',
-        "    envVars:",
-        "      - key: BUN_VERSION",
-        '        value: "1.3"',
-        "      - key: PORT",
-        '        value: "4003"',
-      ].join("\n"),
-    );
+    expectRenderBlock(yaml, {
+      name: "pkgmgr",
+      rootDir: "services/pkgmgr",
+      buildCommand: "bun install",
+      startCommand: "bun run start",
+      bunVersion: "1.2.4",
+      port: 4001,
+    });
+    expectRenderBlock(yaml, {
+      name: "engine",
+      rootDir: "services/engine",
+      buildCommand: "bun install",
+      startCommand: "bun run start",
+      bunVersion: "1.1.0",
+      port: 4002,
+    });
+    expectRenderBlock(yaml, {
+      name: "locked",
+      rootDir: "services/locked",
+      buildCommand: "bun install --frozen-lockfile",
+      startCommand: "bun run start",
+      bunVersion: "1.3",
+      port: 4003,
+    });
   });
 
   it("uses --frozen-lockfile for both bun.lock and bun.lockb with and without build scripts", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-bun-locks-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
-      "services/text-lock/service.json": service({
-        appName: "text-lock",
-        appType: "backend",
-        port: 4010,
-      }),
-      "services/text-lock/package.json": JSON.stringify({
-        scripts: { build: "tsc", start: "bun run dist/index.js" },
-      }),
-      "services/text-lock/bun.lock": "",
-      "services/bin-lock/service.json": service({
-        appName: "bin-lock",
-        appType: "backend",
-        port: 4011,
-      }),
-      "services/bin-lock/package.json": JSON.stringify({
-        scripts: { build: "tsc", start: "bun run dist/index.js" },
-      }),
-      "services/bin-lock/bun.lockb": "",
+      ...backendServiceFiles(
+        "services/text-lock",
+        4010,
+        { scripts: { build: "tsc", start: "bun run dist/index.js" } },
+        { "bun.lock": "" },
+      ),
+      ...backendServiceFiles(
+        "services/bin-lock",
+        4011,
+        { scripts: { build: "tsc", start: "bun run dist/index.js" } },
+        { "bun.lockb": "" },
+      ),
     });
     const result = await run(["render"], root);
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
     const yaml = fs.readFileSync(path.join(root, "render.yaml"), "utf-8");
-    expect(yaml).toContain(
-      [
-        '    name: "text-lock"',
-        "    runtime: node",
-        '    rootDir: "services/text-lock"',
-        '    buildCommand: "bun install --frozen-lockfile && bun run build"',
-        '    startCommand: "bun run start"',
-      ].join("\n"),
-    );
-    expect(yaml).toContain(
-      [
-        '    name: "bin-lock"',
-        "    runtime: node",
-        '    rootDir: "services/bin-lock"',
-        '    buildCommand: "bun install --frozen-lockfile && bun run build"',
-        '    startCommand: "bun run start"',
-      ].join("\n"),
-    );
+    expectRenderBlock(yaml, {
+      name: "text-lock",
+      rootDir: "services/text-lock",
+      buildCommand: "bun install --frozen-lockfile && bun run build",
+      startCommand: "bun run start",
+    });
+    expectRenderBlock(yaml, {
+      name: "bin-lock",
+      rootDir: "services/bin-lock",
+      buildCommand: "bun install --frozen-lockfile && bun run build",
+      startCommand: "bun run start",
+    });
   });
 
   it("detects Bun across chained commands and build/start lifecycle hooks", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-bun-hooks-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
-      "services/chained/service.json": service({
-        appName: "chained",
-        appType: "backend",
-        port: 4020,
-      }),
-      "services/chained/package.json": JSON.stringify({
+      ...backendServiceFiles("services/chained", 4020, {
         scripts: {
           build: "tsc",
           start: "prisma migrate deploy && NODE_ENV=production bun run dist/index.js",
         },
       }),
-      "services/prestart/service.json": service({
-        appName: "prestart",
-        appType: "backend",
-        port: 4021,
+      ...backendServiceFiles("services/prestart", 4021, {
+        scripts: { prestart: "bun run src/migrate.ts", start: "node dist/index.js" },
       }),
-      "services/prestart/package.json": JSON.stringify({
-        scripts: {
-          prestart: "bun run src/migrate.ts",
-          start: "node dist/index.js",
-        },
-      }),
-      "services/buildhook/service.json": service({
-        appName: "buildhook",
-        appType: "backend",
-        port: 4022,
-      }),
-      "services/buildhook/package.json": JSON.stringify({
+      ...backendServiceFiles("services/buildhook", 4022, {
         scripts: {
           build: "tsc",
           postbuild: "dotenv -e .env -- bun run scripts/verify.ts",
           start: "node dist/index.js",
         },
       }),
-      "services/indirect/service.json": service({
-        appName: "indirect",
-        appType: "backend",
-        port: 4023,
-      }),
-      "services/indirect/package.json": JSON.stringify({
-        scripts: {
-          serve: "bun run dist/index.js",
-          start: "npm run serve",
-        },
+      ...backendServiceFiles("services/indirect", 4023, {
+        scripts: { serve: "bun run dist/index.js", start: "npm run serve" },
       }),
     });
     const result = await run(["render"], root);
@@ -564,73 +537,47 @@ describe("flisk-export render", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-npm-warn-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
-      "services/npm-pkgmgr/service.json": service({
-        appName: "npm-pkgmgr",
-        appType: "backend",
-        port: 4030,
-      }),
-      "services/npm-pkgmgr/package.json": JSON.stringify({
+      ...backendServiceFiles("services/npm-pkgmgr", 4030, {
         packageManager: "npm@10.9.0",
         scripts: { build: "tsc", start: "bun run dist/index.js" },
       }),
-      "services/npm-lock/service.json": service({
-        appName: "npm-lock",
-        appType: "backend",
-        port: 4031,
-      }),
-      "services/npm-lock/package.json": JSON.stringify({
-        scripts: { start: "prisma migrate deploy && bun run dist/index.js" },
-      }),
-      "services/npm-lock/package-lock.json": "{}",
-      "services/npm-valid/service.json": service({
-        appName: "npm-valid",
-        appType: "backend",
-        port: 4032,
-      }),
-      "services/npm-valid/package.json": JSON.stringify({
-        packageManager: "npm@10.9.0",
-        scripts: { start: "node server.js" },
-      }),
-      "services/npm-valid/bun.lock": "",
-      "services/deno-app/service.json": service({
-        appName: "deno-app",
-        appType: "backend",
-        port: 4033,
-      }),
-      "services/deno-app/package.json": JSON.stringify({
+      ...backendServiceFiles(
+        "services/npm-lock",
+        4031,
+        { scripts: { start: "prisma migrate deploy && bun run dist/index.js" } },
+        { "package-lock.json": "{}" },
+      ),
+      ...backendServiceFiles(
+        "services/npm-valid",
+        4032,
+        { packageManager: "npm@10.9.0", scripts: { start: "node server.js" } },
+        { "bun.lock": "" },
+      ),
+      ...backendServiceFiles("services/deno-app", 4033, {
         scripts: { start: "deno run --allow-net src/main.ts" },
       }),
     });
 
     const dry = await run(["render", "--dry-run"], root);
     expect(dry.status).toBe(0);
-    expect(dry.stdout).toContain(
-      [
-        '    name: "npm-pkgmgr"',
-        "    runtime: node",
-        '    rootDir: "services/npm-pkgmgr"',
-        '    buildCommand: "npm install && npm run build"',
-        '    startCommand: "npm start"',
-      ].join("\n"),
-    );
-    expect(dry.stdout).toContain(
-      [
-        '    name: "npm-lock"',
-        "    runtime: node",
-        '    rootDir: "services/npm-lock"',
-        '    buildCommand: "npm install"',
-        '    startCommand: "npm start"',
-      ].join("\n"),
-    );
-    expect(dry.stdout).toContain(
-      [
-        '    name: "npm-valid"',
-        "    runtime: node",
-        '    rootDir: "services/npm-valid"',
-        '    buildCommand: "npm install"',
-        '    startCommand: "npm start"',
-      ].join("\n"),
-    );
+    expectRenderBlock(dry.stdout, {
+      name: "npm-pkgmgr",
+      rootDir: "services/npm-pkgmgr",
+      buildCommand: "npm install && npm run build",
+      startCommand: "npm start",
+    });
+    expectRenderBlock(dry.stdout, {
+      name: "npm-lock",
+      rootDir: "services/npm-lock",
+      buildCommand: "npm install",
+      startCommand: "npm start",
+    });
+    expectRenderBlock(dry.stdout, {
+      name: "npm-valid",
+      rootDir: "services/npm-valid",
+      buildCommand: "npm install",
+      startCommand: "npm start",
+    });
     expect(dry.stdout).not.toContain("BUN_VERSION");
     expect(dry.stderr).toContain('Warning: npm-pkgmgr: build/start scripts invoke "bun"');
     expect(dry.stderr).toContain('Warning: npm-lock: build/start scripts invoke "bun"');
@@ -642,12 +589,7 @@ describe("flisk-export render", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-no-fp-"));
     writeFiles(root, {
       ".flisk/project.json": "{}",
-      "services/node-dev-bun/service.json": service({
-        appName: "node-dev-bun",
-        appType: "backend",
-        port: 4040,
-      }),
-      "services/node-dev-bun/package.json": JSON.stringify({
+      ...backendServiceFiles("services/node-dev-bun", 4040, {
         scripts: {
           dev: "bun --watch src/index.ts",
           test: "bun test",
@@ -656,16 +598,8 @@ describe("flisk-export render", () => {
           start: 'echo "bun run start" && node dist/bundle.js',
         },
       }),
-      "services/no-build-hook/service.json": service({
-        appName: "no-build-hook",
-        appType: "backend",
-        port: 4041,
-      }),
-      "services/no-build-hook/package.json": JSON.stringify({
-        scripts: {
-          prebuild: "bun run scripts/gen.ts",
-          start: "node dist/index.js",
-        },
+      ...backendServiceFiles("services/no-build-hook", 4041, {
+        scripts: { prebuild: "bun run scripts/gen.ts", start: "node dist/index.js" },
       }),
     });
     const result = await run(["render"], root);
