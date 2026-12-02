@@ -121,7 +121,9 @@ function program(io: Io): Command {
           ]);
         }
       }
-      const content = buildRenderBlueprint(repoRoot, resources);
+      const content = buildRenderBlueprint(repoRoot, resources, {
+        warn: (message) => io.err(`Warning: ${message}\n`),
+      });
       warnSkippedEnv(io, resources);
       const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : repoRoot;
       emit(io, join(outDir, "render.yaml"), content, options);

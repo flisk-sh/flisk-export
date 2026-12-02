@@ -190,18 +190,195 @@ export function assertUniqueDeployNames(resources: readonly Resource[]): void {
   }
 }
 
-function detectBun(dir: string, pkg: PackageJson): string | null {
-  if (existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"))) {
-    return extractBunVersion(pkg) ?? "1.3";
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_WRAPPERS = new Set(["command", "cross-env", "env", "exec", "nohup", "time"]);
+const DOUBLE_DASH_WRAPPERS = new Set(["dotenv", "dotenvx"]);
+const START_LIFECYCLE_SCRIPTS = ["prestart", "start", "poststart"] as const;
+const BUILD_LIFECYCLE_SCRIPTS = ["prebuild", "build", "postbuild"] as const;
+
+function splitShellSegments(script: string): string[][] {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let hasToken = false;
+
+  const pushToken = () => {
+    if (hasToken) {
+      tokens.push(current);
+      current = "";
+      hasToken = false;
+    }
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < script.length) {
+        current += script[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < script.length) {
+      current += script[++i];
+      hasToken = true;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "\n" ||
+      ch === "\r"
+    ) {
+      if ((ch === "&" || ch === "|") && script[i + 1] === ch) i++;
+      pushSegment();
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    current += ch;
+    hasToken = true;
   }
-  if (pkg.packageManager?.startsWith("bun")) {
-    return extractBunVersion(pkg) ?? "1.3";
+  pushSegment();
+  return segments;
+}
+
+function commandOfSegment(
+  tokens: readonly string[],
+): { command: string; args: readonly string[] } | undefined {
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i];
+    if (ENV_ASSIGNMENT.test(token)) {
+      i++;
+      continue;
+    }
+    const base = token.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+    if (SHELL_WRAPPERS.has(base)) {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) i++;
+      continue;
+    }
+    if (DOUBLE_DASH_WRAPPERS.has(base)) {
+      const dashIdx = tokens.indexOf("--", i + 1);
+      if (dashIdx !== -1 && dashIdx + 1 < tokens.length) {
+        i = dashIdx + 1;
+        continue;
+      }
+    }
+    return base ? { command: base, args: tokens.slice(i + 1) } : undefined;
   }
-  const startScript = typeof pkg.scripts.start === "string" ? pkg.scripts.start : "";
-  if (/^bun\b/.test(startScript.trim())) {
-    return extractBunVersion(pkg) ?? "1.3";
+  return undefined;
+}
+
+function collectScriptCommands(
+  scripts: Record<string, unknown>,
+  scriptName: string,
+  commands: string[],
+  visited: Set<string>,
+): void {
+  if (visited.has(scriptName)) return;
+  const raw = scripts[scriptName];
+  if (typeof raw !== "string") return;
+  visited.add(scriptName);
+
+  for (const segment of splitShellSegments(raw)) {
+    const parsed = commandOfSegment(segment);
+    if (!parsed) continue;
+    commands.push(parsed.command);
+    if ((parsed.command === "npm" || parsed.command === "bun") && parsed.args[0] === "run") {
+      const target = parsed.args.slice(1).find((arg) => !arg.startsWith("-"));
+      if (target) collectScriptCommands(scripts, target, commands, visited);
+    }
   }
-  return null;
+}
+
+function executedLifecycleCommands(pkg: PackageJson, hasBuild: boolean): string[] {
+  const names: string[] = [...START_LIFECYCLE_SCRIPTS];
+  if (hasBuild) names.push(...BUILD_LIFECYCLE_SCRIPTS);
+  const commands: string[] = [];
+  const visited = new Set<string>();
+  for (const name of names) {
+    collectScriptCommands(pkg.scripts, name, commands, visited);
+  }
+  return commands;
+}
+
+function hasBunLockfile(dir: string): boolean {
+  return existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"));
+}
+
+function hasNpmLockfile(dir: string): boolean {
+  return existsSync(join(dir, "package-lock.json")) || existsSync(join(dir, "npm-shrinkwrap.json"));
+}
+
+function isBunPackageManager(pkg: PackageJson): boolean {
+  return pkg.packageManager === "bun" || Boolean(pkg.packageManager?.startsWith("bun@"));
+}
+
+function isExplicitNpmConfig(dir: string, pkg: PackageJson): boolean {
+  if (pkg.packageManager === "npm" || pkg.packageManager?.startsWith("npm@")) return true;
+  if (isBunPackageManager(pkg) || hasBunLockfile(dir)) return false;
+  if (hasNpmLockfile(dir)) return true;
+  return typeof pkg.engines?.npm === "string" && typeof pkg.engines?.bun !== "string";
+}
+
+function selectPackageManager(
+  dir: string,
+  pkg: PackageJson,
+  invokedCommands: readonly string[],
+): "bun" | "npm" {
+  if (isBunPackageManager(pkg)) return "bun";
+  if (pkg.packageManager || isExplicitNpmConfig(dir, pkg)) return "npm";
+  if (hasBunLockfile(dir)) return "bun";
+  if (invokedCommands.some((cmd) => cmd === "bun" || cmd === "bunx")) return "bun";
+  return "npm";
+}
+
+function runtimeMismatchWarnings(
+  resourceName: string,
+  invokedCommands: readonly string[],
+  bunVersion: string | null,
+): string[] {
+  const unique = [...new Set(invokedCommands)];
+  const warnings: string[] = [];
+  if (bunVersion === null) {
+    const bunCmds = unique.filter((cmd) => cmd === "bun" || cmd === "bunx");
+    if (bunCmds.length > 0) {
+      const list = bunCmds.map((cmd) => `"${cmd}"`).join(", ");
+      warnings.push(
+        `${resourceName}: build/start scripts invoke ${list} while render.yaml uses npm on runtime: node without BUN_VERSION. Add bun.lock/bun.lockb, set packageManager to "bun", or use Node commands.`,
+      );
+    }
+  }
+  if (unique.includes("deno")) {
+    warnings.push(
+      `${resourceName}: build/start scripts invoke "deno" while render.yaml uses runtime: node, which does not include Deno. Add a Dockerfile or switch the script to Node/Bun.`,
+    );
+  }
+  return warnings;
 }
 
 function extractBunVersion(pkg: PackageJson): string | null {
@@ -218,7 +395,7 @@ function extractBunVersion(pkg: PackageJson): string | null {
 }
 
 /** One service block of a Render Blueprint, indented for the `services:` list. */
-function renderService(repoRoot: string, resource: Resource): string[] {
+function renderService(repoRoot: string, resource: Resource, warnings: string[]): string[] {
   assertExportable(resource);
   const lines = ["  - type: web", `    name: ${quote(deployName(resource.name))}`];
   const docker = dockerBuildOf(resource);
@@ -248,19 +425,26 @@ function renderService(repoRoot: string, resource: Resource): string[] {
         "Add a start script to package.json, add a Dockerfile to the resource directory, or export one resource with --resource",
       ]);
     } else {
-      bunVersion = detectBun(resource.path, pkg);
-      const buildCmd = bunVersion
-        ? hasBuild
-          ? "bun install && bun run build"
-          : "bun install"
-        : hasBuild
-          ? "npm install && npm run build"
-          : "npm install";
+      const invokedCommands = executedLifecycleCommands(pkg, hasBuild);
+      const pm = selectPackageManager(resource.path, pkg, invokedCommands);
+      bunVersion = pm === "bun" ? (extractBunVersion(pkg) ?? "1.3") : null;
+      const bunInstall = hasBunLockfile(resource.path)
+        ? "bun install --frozen-lockfile"
+        : "bun install";
+      const buildCmd =
+        pm === "bun"
+          ? hasBuild
+            ? `${bunInstall} && bun run build`
+            : bunInstall
+          : hasBuild
+            ? "npm install && npm run build"
+            : "npm install";
+      warnings.push(...runtimeMismatchWarnings(resource.name, invokedCommands, bunVersion));
       lines.push(
         "    runtime: node",
         `    rootDir: ${quote(relPath(repoRoot, resource.path) || ".")}`,
         `    buildCommand: ${quote(buildCmd)}`,
-        `    startCommand: ${quote(bunVersion ? "bun run start" : "npm start")}`,
+        `    startCommand: ${quote(pm === "bun" ? "bun run start" : "npm start")}`,
       );
     }
   } else if (image !== undefined) {
@@ -298,19 +482,29 @@ function renderService(repoRoot: string, resource: Resource): string[] {
   return lines;
 }
 
+export interface RenderOptions {
+  warn?: (message: string) => void;
+}
+
 /**
  * A Render Blueprint for the given resources. `repoRoot` is the git repository root, which Render reads every path
  * against. Every env var is listed by name with `sync: false`, never a value.
  */
-export function buildRenderBlueprint(repoRoot: string, resources: readonly Resource[]): string {
+export function buildRenderBlueprint(
+  repoRoot: string,
+  resources: readonly Resource[],
+  options: RenderOptions = {},
+): string {
   assertUniqueDeployNames(resources);
+  const warnings: string[] = [];
   const header = [
     "# Render Blueprint written by `flisk export render` from service.json. Nothing was deployed.",
     "# Review it, commit it at the root of the git repository, then on render.com: New -> Blueprint.",
     "# Render asks for every envVars value marked sync: false; no secret value is in this file.",
     "services:",
   ];
-  const blocks = resources.flatMap((resource) => renderService(repoRoot, resource));
+  const blocks = resources.flatMap((resource) => renderService(repoRoot, resource, warnings));
+  for (const warning of warnings) options.warn?.(warning);
   return `${[...header, ...blocks].join("\n")}\n`;
 }
 
