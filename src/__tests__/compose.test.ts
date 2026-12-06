@@ -9,7 +9,7 @@ import { main } from "../main.js";
 function res(config: Record<string, unknown>, dir = "/p/services/s/x"): Resource {
   return {
     name: String(config.appName),
-    path: dir,
+    path: path.resolve(dir),
     type: String(config.appType ?? "bring-your-own"),
     config,
   };
