@@ -876,6 +876,68 @@ describe("flisk-export render", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('Resource "api" has no start script');
   });
+
+  it("exports the renderable resources and names the skipped ones when one cannot be built (#585)", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-partial-"));
+    writeFiles(root, {
+      ".flisk/project.json": "{}",
+      "services/api/service.json": service({
+        appName: "api",
+        appType: "backend",
+        port: 3000,
+      }),
+      "services/api/package.json": JSON.stringify({
+        scripts: { start: "node index.js" },
+      }),
+      "services/proxy/service.json": service({
+        appName: "proxy",
+        appType: "bring-your-own",
+      }),
+    });
+    const dry = await run(["render", "--dry-run"], root);
+    expect(dry.status).toBe(0);
+    expect(dry.stdout).toContain('name: "api"');
+    expect(dry.stdout).not.toContain('name: "proxy"');
+    expect(dry.stderr).toContain("skipped proxy");
+    expect(dry.stderr).toContain(
+      'Resource "proxy" has neither a Dockerfile, a package.json nor an image',
+    );
+
+    const written = await run(["render"], root);
+    expect(written.status).toBe(0);
+    const yaml = fs.readFileSync(path.join(root, "render.yaml"), "utf-8");
+    expect(yaml).toContain('name: "api"');
+    expect(yaml).not.toContain('name: "proxy"');
+
+    const single = await run(["render", "--resource", "proxy"], root);
+    expect(single.status).toBe(1);
+    expect(single.stderr).toContain(
+      'Resource "proxy" has neither a Dockerfile, a package.json nor an image',
+    );
+  });
+
+  it("still fails when no resource can be built (#585)", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-none-"));
+    writeFiles(root, {
+      ".flisk/project.json": "{}",
+      "services/api/service.json": service({
+        appName: "api",
+        appType: "backend",
+        port: 3000,
+      }),
+      "services/api/package.json": JSON.stringify({
+        scripts: { build: "tsc" },
+      }),
+      "services/proxy/service.json": service({
+        appName: "proxy",
+        appType: "bring-your-own",
+      }),
+    });
+    const result = await run(["render"], root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/has no start script|has neither a Dockerfile/);
+    expect(fs.existsSync(path.join(root, "render.yaml"))).toBe(false);
+  });
 });
 
 describe("flisk-export wrangler", () => {

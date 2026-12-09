@@ -163,13 +163,32 @@ function program(io: Io): Command {
           ]);
         }
       }
+      const unbuildable: { resource: Resource; error: ExportError }[] = [];
       const content = buildRenderBlueprint(
         repoRoot,
         resources,
-        { warn: (message) => io.err(`Warning: ${message}\n`) },
+        {
+          warn: (message) => io.err(`Warning: ${message}\n`),
+          ...(options.resource
+            ? {}
+            : {
+                skip: (resource: Resource, error: ExportError) => {
+                  unbuildable.push({ resource, error });
+                },
+              }),
+        },
         all,
       );
-      warnSkippedEnv(io, resources);
+      if (unbuildable.length === resources.length && unbuildable.length > 0) {
+        throw unbuildable[0]?.error;
+      }
+      for (const { resource, error } of unbuildable) {
+        io.err(`Warning: skipped ${resource.name}: ${error.message}\n`);
+      }
+      const exported = resources.filter(
+        (resource) => !unbuildable.some((entry) => entry.resource === resource),
+      );
+      warnSkippedEnv(io, exported);
       const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : repoRoot;
       emit(io, join(outDir, "render.yaml"), content, options);
     });
