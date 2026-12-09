@@ -6,6 +6,7 @@
  * environment value is ever copied, only the names (Render asks for each value itself because of `sync: false`).
  * The one value written is the service port, which is not a secret.
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Resource } from "./discover.js";
@@ -351,22 +352,32 @@ function executedLifecycleCommands(pkg: PackageJson, hasBuild: boolean): string[
   return commands;
 }
 
-function hasBunLockfile(dir: string): boolean {
-  return existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"));
+/** How a file is looked up: on disk, or as a git checkout would see it. */
+type Exists = (file: string) => boolean;
+
+function hasBunLockfile(dir: string, exists: Exists = existsSync): boolean {
+  return exists(join(dir, "bun.lock")) || exists(join(dir, "bun.lockb"));
 }
 
-function hasNpmLockfile(dir: string): boolean {
-  return existsSync(join(dir, "package-lock.json")) || existsSync(join(dir, "npm-shrinkwrap.json"));
+function hasNpmLockfile(dir: string, exists: Exists = existsSync): boolean {
+  return exists(join(dir, "package-lock.json")) || exists(join(dir, "npm-shrinkwrap.json"));
+}
+
+/** Whether the file exists and git does not ignore it, which is what a build from a git checkout sees. */
+function isCommittable(file: string): boolean {
+  if (!existsSync(file)) return false;
+  // Exit 0 means ignored (a tracked file is never reported); 1 means not, and 128 means no git repository.
+  return spawnSync("git", ["check-ignore", "-q", file], { cwd: dirname(file) }).status !== 0;
 }
 
 function isBunPackageManager(pkg: PackageJson): boolean {
   return pkg.packageManager === "bun" || Boolean(pkg.packageManager?.startsWith("bun@"));
 }
 
-function isExplicitNpmConfig(dir: string, pkg: PackageJson): boolean {
+function isExplicitNpmConfig(dir: string, pkg: PackageJson, exists: Exists = existsSync): boolean {
   if (pkg.packageManager === "npm" || pkg.packageManager?.startsWith("npm@")) return true;
-  if (isBunPackageManager(pkg) || hasBunLockfile(dir)) return false;
-  if (hasNpmLockfile(dir)) return true;
+  if (isBunPackageManager(pkg) || hasBunLockfile(dir, exists)) return false;
+  if (hasNpmLockfile(dir, exists)) return true;
   return typeof pkg.engines?.npm === "string" && typeof pkg.engines?.bun !== "string";
 }
 
@@ -374,10 +385,11 @@ function selectPackageManager(
   dir: string,
   pkg: PackageJson,
   invokedCommands: readonly string[],
+  exists: Exists = existsSync,
 ): "bun" | "npm" {
   if (isBunPackageManager(pkg)) return "bun";
-  if (pkg.packageManager || isExplicitNpmConfig(dir, pkg)) return "npm";
-  if (hasBunLockfile(dir)) return "bun";
+  if (pkg.packageManager || isExplicitNpmConfig(dir, pkg, exists)) return "npm";
+  if (hasBunLockfile(dir, exists)) return "bun";
   if (invokedCommands.some((cmd) => cmd === "bun" || cmd === "bunx")) return "bun";
   return "npm";
 }
@@ -659,13 +671,17 @@ const VITE_META_FRAMEWORKS: readonly string[] = [
 const VITE_CONFIGS = ["js", "mjs", "cjs", "ts", "mts", "cts"].map((ext) => `vite.config.${ext}`);
 
 /** The nearest directory from `dir` up to `repoRoot`, above `dir`, that declares a package workspace. */
-function workspaceRootOf(repoRoot: string, dir: string): string | undefined {
+function workspaceRootOf(
+  repoRoot: string,
+  dir: string,
+  exists: Exists = existsSync,
+): string | undefined {
   let current = dir;
   while (current !== repoRoot && dirname(current) !== current) {
     current = dirname(current);
-    if (existsSync(join(current, "pnpm-workspace.yaml"))) return current;
+    if (exists(join(current, "pnpm-workspace.yaml"))) return current;
     const file = join(current, "package.json");
-    if (!existsSync(file)) continue;
+    if (!exists(file)) continue;
     try {
       if (record(JSON.parse(readFileSync(file, "utf-8"))).workspaces) return current;
     } catch {
@@ -709,9 +725,9 @@ function nonRootBases(scripts: readonly string[], configs: readonly string[]): s
 function otherPackageManager(dir: string, pkg: PackageJson): string | undefined {
   const declared = pkg.packageManager?.split("@")[0];
   if (declared) return declared === "pnpm" || declared === "yarn" ? declared : undefined;
-  if (hasBunLockfile(dir) || hasNpmLockfile(dir)) return undefined;
-  if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm";
-  return existsSync(join(dir, "yarn.lock")) ? "yarn" : undefined;
+  if (hasBunLockfile(dir, isCommittable) || hasNpmLockfile(dir, isCommittable)) return undefined;
+  if (isCommittable(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+  return isCommittable(join(dir, "yarn.lock")) ? "yarn" : undefined;
 }
 
 function dependsOnNames(resource: Resource): string[] {
@@ -727,7 +743,7 @@ export function vercelEnvNames(resource: Resource): string[] {
   const secrets = (Array.isArray(required) ? required : []).filter(
     (name): name is string => typeof name === "string" && ENV_NAME.test(name),
   );
-  return [...new Set([...envVarNames(resource), ...secrets])].sort();
+  return [...new Set([...envVarNames(resource), ...secrets])].sort((x, y) => x.localeCompare(y));
 }
 
 /** The other export that accepts this resource, if any: neither render nor wrangler takes a type outside EXPORTABLE_TYPES. */
@@ -744,15 +760,100 @@ function otherExportHints(resource: Resource): string[] {
   ];
 }
 
+/** The build config `flisk up` writes, which Flisk's default frontend scaffold builds with. */
+const GENERATED_BUILD_CONFIG = ".autogenerated/vite.config.build.autogenerated.ts";
+const SCAFFOLD_BUILD =
+  /^(?:(tsc(?: --noEmit)?) && )?vite build --config \.autogenerated\/vite\.config\.build\.autogenerated\.ts$/;
+// The whole script must be the guard, so a prebuild that does anything else is never skipped.
+const SCAFFOLD_GUARD =
+  /^bun -e 'if\(!require\("fs"\)\.existsSync\("\.autogenerated\/vite\.config\.build\.autogenerated\.ts"\)\)\{console\.error\("[^"'\\]*"\);process\.exit\(1\)\}'$/;
+
+/** The file name of the committed Vite config that replaces the generated one on Vercel. */
+export const VERCEL_VITE_CONFIG = "vite.config.vercel.mjs";
+
+/** The Vite plugin of each Flisk frontend framework, as in the engine's generators/vite/frameworks/*.star. */
+const FRAMEWORK_PLUGINS: Record<string, { name?: string; load?: string; call?: string }> = {
+  react: {
+    name: "@vitejs/plugin-react",
+    load: 'import react from "@vitejs/plugin-react";',
+    call: "react()",
+  },
+  vue: { name: "@vitejs/plugin-vue", load: 'import vue from "@vitejs/plugin-vue";', call: "vue()" },
+  svelte: {
+    name: "@sveltejs/vite-plugin-svelte",
+    load: 'import { svelte } from "@sveltejs/vite-plugin-svelte";',
+    call: "svelte()",
+  },
+  preact: {
+    name: "@preact/preset-vite",
+    load: 'import preact from "@preact/preset-vite";',
+    call: "preact()",
+  },
+  solid: {
+    name: "vite-plugin-solid",
+    load: 'import solid from "vite-plugin-solid";',
+    call: "solid()",
+  },
+  qwik: {
+    name: "@builder.io/qwik",
+    load: 'import { qwikVite } from "@builder.io/qwik/optimizer";',
+    call: "qwikVite({ csr: true })",
+  },
+  lit: {},
+  vanilla: {},
+};
+FRAMEWORK_PLUGINS["tanstack-router"] = FRAMEWORK_PLUGINS.react;
+
+function viteConfigText(plugin: { load?: string; call?: string }): string {
+  return `${[
+    "// Written by `flisk export vercel`. It stands in for the git-ignored Vite config that `flisk up` writes.",
+    'import { fileURLToPath } from "node:url";',
+    ...(plugin.load ? [plugin.load] : []),
+    'import { defineConfig } from "vite";',
+    "",
+    "export default defineConfig({",
+    '  base: "/",',
+    `  plugins: [${plugin.call ?? ""}],`,
+    '  define: { global: "globalThis" },',
+    '  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },',
+    "});",
+  ].join("\n")}\n`;
+}
+
+/** A source, HTML or tsconfig file that needs something only `flisk up` writes, relative to the resource. */
+function usesGeneratedFiles(dir: string): string | undefined {
+  const imports = /(?:\bfrom|\bimport)\s*\(?\s*["'][^"'\n]*(?:@\/|\.)autogenerated\b/;
+  const sources = existsSync(join(dir, "src"))
+    ? readdirSync(join(dir, "src"), { recursive: true, encoding: "utf-8" })
+        .filter((file) => /\.(?:[cm]?[jt]sx?|vue|svelte)$/.test(file))
+        .map((file) => join("src", file))
+    : [];
+  const checks: [string, RegExp][] = [
+    ...sources.map((file): [string, RegExp] => [file, imports]),
+    ["index.html", /\.autogenerated\//],
+    ["tsconfig.json", /"extends"\s*:[^\n]*\.autogenerated\//],
+  ];
+  return checks.find(([file, pattern]) => {
+    const path = join(dir, file);
+    return existsSync(path) && pattern.test(readFileSync(path, "utf-8"));
+  })?.[0];
+}
+
+export interface VercelFiles {
+  vercelJson: string;
+  /** VERCEL_VITE_CONFIG for the resource directory, only for Flisk's default Vite scaffold. */
+  viteConfig?: string;
+}
+
 /**
  * A vercel.json for one frontend resource, read by Vercel when the resource directory is the project Root Directory.
  * Every key is in https://openapi.vercel.sh/vercel.json. The file holds no env name or value.
  */
-export function buildVercelJson(
+export function buildVercelFiles(
   repoRoot: string,
   resource: Resource,
   options: RenderOptions = {},
-): string {
+): VercelFiles {
   const warn = (message: string) => options.warn?.(`${resource.name}: ${message}`);
   if (resource.type !== "frontend") {
     const what = resource.type ? `a ${resource.type}` : "a resource with no appType";
@@ -773,20 +874,45 @@ export function buildVercelJson(
   const buildScripts = new Set<string>();
   collectScriptWithHooks(pkg.scripts, "build", [], buildScripts);
   const buildTexts = [...buildScripts].map((name) => String(pkg.scripts[name]));
-  const generated = [...buildScripts].find((name) =>
-    String(pkg.scripts[name]).includes(".autogenerated/"),
+  const isVite =
+    "vite" in pkg.dependencies && !VITE_META_FRAMEWORKS.some((n) => n in pkg.dependencies);
+  const scaffold = SCAFFOLD_BUILD.exec(String(pkg.scripts.build ?? ""));
+  const guarded = SCAFFOLD_GUARD.test(String(pkg.scripts.prebuild ?? ""));
+  const generated = [...buildScripts].find(
+    (name) =>
+      String(pkg.scripts[name]).includes(".autogenerated/") &&
+      !(scaffold && (name === "build" || (name === "prebuild" && guarded))),
   );
-  if (generated) {
-    throw new ExportError(
-      `Resource "${resource.name}" script "${generated}" uses .autogenerated/, which only \`flisk up\` writes and git ignores, so the build would fail on Vercel`,
+  const refuse = (what: string) =>
+    new ExportError(
+      `Resource "${resource.name}" ${what}, which only \`flisk up\` writes and git ignores, so the build would fail on Vercel`,
       [
-        "Commit your own vite.config.ts (and any other file the script needs) outside .autogenerated/",
+        "Commit your own vite.config.ts (and any other file the build needs) outside .autogenerated/",
         'Then point the script at it, for example "build": "vite build", and run this export again',
       ],
     );
+  if (generated) throw refuse(`script "${generated}" uses .autogenerated/`);
+
+  let plugin: (typeof FRAMEWORK_PLUGINS)[string] | undefined;
+  if (scaffold) {
+    const file = usesGeneratedFiles(resource.path);
+    if (file) throw refuse(`file "${file}" uses .autogenerated/`);
+    const framework = resource.config.framework ?? "react";
+    if (typeof framework === "string" && Object.hasOwn(FRAMEWORK_PLUGINS, framework)) {
+      plugin = FRAMEWORK_PLUGINS[framework];
+    }
+    if (!plugin || !isVite) {
+      throw refuse(
+        `builds with ${GENERATED_BUILD_CONFIG} but is not a Vite app with a known service.json framework`,
+      );
+    }
+    if (plugin.name && !(plugin.name in pkg.dependencies)) {
+      warn(`${VERCEL_VITE_CONFIG} imports ${plugin.name}, which package.json does not list.`);
+    }
   }
 
-  const workspace = workspaceRootOf(repoRoot, resource.path);
+  // Flisk git-ignores the root package.json and lock files it writes, so Vercel never sees those.
+  const workspace = workspaceRootOf(repoRoot, resource.path, isCommittable);
   // A workspace member usually has no lock file of its own: the package manager is the workspace root's.
   const ownsChoice =
     pkg.packageManager !== undefined ||
@@ -797,40 +923,54 @@ export function buildVercelJson(
       "npm-shrinkwrap.json",
       "pnpm-lock.yaml",
       "yarn.lock",
-    ].some((file) => existsSync(join(resource.path, file)));
+    ].some((file) => isCommittable(join(resource.path, file)));
   const pmDir = workspace && !ownsChoice ? workspace : resource.path;
   const pmPkg = pmDir === resource.path ? pkg : (readPackageJson(pmDir) ?? pkg);
 
   const config: Record<string, unknown> = { $schema: "https://openapi.vercel.sh/vercel.json" };
-  const isVite =
-    "vite" in pkg.dependencies && !VITE_META_FRAMEWORKS.some((n) => n in pkg.dependencies);
   if (isVite) config.framework = "vite";
 
   const other = otherPackageManager(pmDir, pmPkg);
+  let pm: string;
   if (other) {
+    pm = other;
     warn(
-      `uses ${other}, so installCommand and buildCommand are left out for Vercel to detect from the lock file.`,
+      `uses ${other}, so ${scaffold ? "installCommand is" : "installCommand and buildCommand are"} left out for Vercel to detect from the lock file.`,
     );
   } else {
     const commands: string[] = [];
     if (hasBuild) collectScriptWithHooks(pkg.scripts, "build", commands, new Set());
-    const pm = selectPackageManager(pmDir, pmPkg, commands);
+    pm = selectPackageManager(pmDir, pmPkg, commands, isCommittable);
     if (pm === "bun") {
       // Vercel's documented way to pin the Bun release that installs; only an exact version can be written.
       const pinned = /^bun@(\d+\.\d+\.\d+)(?:\+.*)?$/.exec(pmPkg.packageManager ?? "")?.[1];
       const install = pinned ? `bunx bun@${pinned} install` : "bun install";
       // In a workspace Bun reads only the root's lock file; a member's own would make a frozen install fail.
-      const locked = hasBunLockfile(workspace ?? pmDir);
+      const locked = hasBunLockfile(workspace ?? pmDir, isCommittable);
       config.installCommand = locked ? `${install} --frozen-lockfile` : install;
     } else {
       config.installCommand = "npm install";
     }
     if (hasBuild) config.buildCommand = `${pm} run build`;
   }
+  if (scaffold) {
+    // The binaries are run directly, so the guard that waits for `flisk up` does not. Other hooks still run.
+    const exec = { bun: "bunx", npm: "npx", pnpm: "pnpm exec", yarn: "yarn" }[pm];
+    config.buildCommand = [
+      typeof pkg.scripts.prebuild === "string" && !guarded ? `${pm} run prebuild` : undefined,
+      scaffold[1] ? `${exec} ${scaffold[1]}` : undefined,
+      `${exec} vite build --config ${VERCEL_VITE_CONFIG}`,
+      typeof pkg.scripts.postbuild === "string" ? `${pm} run postbuild` : undefined,
+    ]
+      .filter(Boolean)
+      .join(" && ");
+  }
 
   if (isVite) {
     config.outputDirectory = "dist";
-    const configs = VITE_CONFIGS.map((file) => join(resource.path, file))
+    // The scaffold build reads only VERCEL_VITE_CONFIG, so another Vite config does not matter there.
+    const configs = (scaffold ? [] : VITE_CONFIGS)
+      .map((file) => join(resource.path, file))
       .filter((file) => existsSync(file))
       .map((file) => readFileSync(file, "utf-8"));
     const customised = [String(pkg.scripts.build ?? ""), ...configs].some((text) =>
@@ -858,7 +998,9 @@ export function buildVercelJson(
   }
 
   if (dockerBuildOf(resource)) warn("Vercel does not use the Dockerfile for this build.");
-  const members = new Set(workspace ? packageNamesUnder(workspace) : []);
+  // Looked up on disk, ignored or not, so a dependency on a sibling package is still reported.
+  const onDisk = workspaceRootOf(repoRoot, resource.path);
+  const members = new Set(onDisk ? packageNamesUnder(onDisk) : []);
   const local = Object.entries(pkg.dependencies)
     .filter(
       ([name, spec]) =>
@@ -866,7 +1008,11 @@ export function buildVercelJson(
         (typeof spec === "string" && /^(workspace|file|link|portal):/.test(spec)),
     )
     .map(([name]) => name);
-  if (local.length > 0) {
+  if (local.length > 0 && onDisk && !workspace) {
+    warn(
+      `depends on workspace or local packages (local dependencies: ${local.join(", ")}), but git ignores the workspace root, so Vercel cannot resolve them. Commit the root package.json and lock file.`,
+    );
+  } else if (local.length > 0) {
     warn(
       `depends on workspace or local packages (local dependencies: ${local.join(", ")}). Keep "Include source files outside of the Root Directory in the Build Step" on, and check that those packages are built.`,
     );
@@ -877,5 +1023,8 @@ export function buildVercelJson(
       `dependsOn ${dependsOn.join(", ")} is not part of the Vercel project. Deploy those separately and point this app at them.`,
     );
   }
-  return `${JSON.stringify(config, null, 2)}\n`;
+  return {
+    vercelJson: `${JSON.stringify(config, null, 2)}\n`,
+    viteConfig: plugin && viteConfigText(plugin),
+  };
 }

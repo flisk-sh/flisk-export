@@ -24,11 +24,12 @@ import { ExportError } from "./errors.js";
 import {
   assertExportable,
   buildRenderBlueprint,
-  buildVercelJson,
+  buildVercelFiles,
   buildWranglerToml,
   EXPORTABLE_TYPES,
   isExportable,
   skippedEnvNames,
+  VERCEL_VITE_CONFIG,
   vercelEnvNames,
 } from "./generate.js";
 
@@ -47,17 +48,21 @@ interface EmitOptions {
   force?: boolean;
 }
 
-function emit(io: Io, filePath: string, content: string, options: EmitOptions): void {
+/**
+ * Checks one target without touching it and returns the step that writes it. A command with two files plans both
+ * first, so a refusal leaves neither written.
+ */
+function plan(io: Io, filePath: string, content: string, options: EmitOptions): () => void {
   const shown = relative(realDir(io.cwd), filePath) || filePath;
   if (options.dryRun) {
-    io.out(`Dry run - would write ${shown} (nothing written, nothing deployed):\n\n`);
-    io.out(content);
-    return;
+    return () => {
+      io.out(`Dry run - would write ${shown} (nothing written, nothing deployed):\n\n`);
+      io.out(content);
+    };
   }
   // A file that already holds exactly this content is not hand-edited: a re-run on an unchanged project is a no-op.
   if (existsSync(filePath) && !options.force && readFileSync(filePath, "utf-8") === content) {
-    io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
-    return;
+    return () => io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
   }
   // lstat, so a link whose target does not exist yet is caught too.
   if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -72,9 +77,15 @@ function emit(io: Io, filePath: string, content: string, options: EmitOptions): 
       "Pass --out <dir> to write it somewhere else",
     ]);
   }
-  mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, content, "utf-8");
-  io.out(`Wrote ${shown}.\n${NOTHING_DEPLOYED}\n`);
+  return () => {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, content, "utf-8");
+    io.out(`Wrote ${shown}.\n${NOTHING_DEPLOYED}\n`);
+  };
+}
+
+function emit(io: Io, filePath: string, content: string, options: EmitOptions): void {
+  plan(io, filePath, content, options)();
 }
 
 /** `dir` with its nearest existing ancestor resolved through links, so it compares with the resource paths. */
@@ -218,18 +229,23 @@ function program(io: Io): Command {
       "--out <dir>",
       "Directory to write vercel.json in (default: the resource directory, which you set as the Vercel Root Directory)",
     )
-    .option("--dry-run", "Print vercel.json instead of writing it", false)
-    .option("--force", "Replace an existing vercel.json", false)
+    .option("--dry-run", "Print the files instead of writing them", false)
+    .option("--force", "Replace an existing vercel.json and vite.config.vercel.mjs", false)
     .action((dir: string | undefined, options: EmitOptions & { resource: string }) => {
       const projectRoot = root(dir);
       const resource = findResource(discover(projectRoot), options.resource);
       const repoRoot = findRepoRoot(projectRoot);
-      const content = buildVercelJson(repoRoot, resource, {
+      const { vercelJson, viteConfig } = buildVercelFiles(repoRoot, resource, {
         warn: (message) => io.err(`Warning: ${message}\n`),
       });
       warnSkippedEnv(io, [resource]);
       const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : resource.path;
-      emit(io, join(outDir, "vercel.json"), content, options);
+      const writes = [plan(io, join(outDir, "vercel.json"), vercelJson, options)];
+      if (viteConfig !== undefined) {
+        // Always in the resource directory: --out moves vercel.json only, and the build runs in the Root Directory.
+        writes.push(plan(io, join(resource.path, VERCEL_VITE_CONFIG), viteConfig, options));
+      }
+      for (const write of writes) write();
       if (outDir !== resource.path) {
         io.err(
           "Warning: Vercel reads vercel.json from the Root Directory only; copy this file there.\n",
