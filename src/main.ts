@@ -1,5 +1,5 @@
 /**
- * `flisk-export render|wrangler|vercel|compose`: writes a deploy file from service.json and stops there. It never deploys, never
+ * `flisk-export render|wrangler|vercel|netlify|compose`: writes a deploy file from service.json and stops there. It never deploys, never
  * creates DNS records and never calls a cloud API. The Flisk CLI runs it as `flisk export` at a pinned version.
  */
 import {
@@ -23,11 +23,13 @@ import {
 import { ExportError } from "./errors.js";
 import {
   assertExportable,
+  buildNetlifyFiles,
   buildRenderBlueprint,
   buildVercelFiles,
   buildWranglerToml,
   EXPORTABLE_TYPES,
   isExportable,
+  NETLIFY_VITE_CONFIG,
   skippedEnvNames,
   VERCEL_VITE_CONFIG,
   vercelEnvNames,
@@ -113,7 +115,7 @@ function program(io: Io): Command {
 
   const cli = new Command("flisk-export")
     .description(
-      "Write deploy files (render.yaml, wrangler.toml, vercel.json, docker-compose.yml) from service.json; never deploys",
+      "Write deploy files (render.yaml, wrangler.toml, vercel.json, netlify.toml, docker-compose.yml) from service.json; never deploys",
     )
     .exitOverride()
     .configureOutput({ writeOut: io.out, writeErr: io.err });
@@ -259,6 +261,47 @@ function program(io: Io): Command {
       }
       const rootDirectory = relative(repoRoot, resource.path) || ".";
       io.err(`Set the Vercel project Root Directory to: ${rootDirectory}\n`);
+    });
+
+  cli
+    .command("netlify")
+    .description("Write a netlify.toml for one frontend resource from service.json; never deploys")
+    .argument("[dir]", "The Flisk project (default: the current directory)")
+    .requiredOption("--resource <name>", "The frontend resource to export")
+    .option(
+      "--out <dir>",
+      "Directory to write netlify.toml in (default: the resource directory, which you set as the Netlify base directory)",
+    )
+    .option("--dry-run", "Print the files instead of writing them", false)
+    .option("--force", "Replace an existing netlify.toml and vite.config.netlify.mjs", false)
+    .action((dir: string | undefined, options: EmitOptions & { resource: string }) => {
+      const projectRoot = root(dir);
+      const resource = findResource(discover(projectRoot), options.resource);
+      const repoRoot = findRepoRoot(projectRoot);
+      const { netlifyToml, viteConfig } = buildNetlifyFiles(repoRoot, resource, {
+        warn: (message) => io.err(`Warning: ${message}\n`),
+      });
+      warnSkippedEnv(io, [resource]);
+      const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : resource.path;
+      const writes = [plan(io, join(outDir, "netlify.toml"), netlifyToml, options)];
+      if (viteConfig !== undefined) {
+        // Always in the resource directory: --out moves netlify.toml only, and the build runs in the base directory.
+        writes.push(plan(io, join(resource.path, NETLIFY_VITE_CONFIG), viteConfig, options));
+      }
+      for (const write of writes) write();
+      if (outDir !== resource.path) {
+        io.err(
+          "Warning: Netlify reads netlify.toml from the base directory only; copy this file there.\n",
+        );
+      }
+      const names = vercelEnvNames(resource);
+      if (names.length > 0) {
+        io.err(
+          `Set these environment variables in the Netlify project (names only; netlify.toml does not hold them): ${names.join(", ")}\n`,
+        );
+      }
+      const rootDirectory = relative(repoRoot, resource.path) || ".";
+      io.err(`Set the Netlify base directory to: ${rootDirectory}\n`);
     });
 
   for (const sub of cli.commands) {

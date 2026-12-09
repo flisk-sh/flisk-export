@@ -1028,3 +1028,70 @@ export function buildVercelFiles(
     viteConfig: plugin && viteConfigText(plugin),
   };
 }
+
+/** The file name of the committed Vite config that replaces the generated one on Netlify. */
+export const NETLIFY_VITE_CONFIG = "vite.config.netlify.mjs";
+
+export interface NetlifyFiles {
+  netlifyToml: string;
+  viteConfig?: string;
+}
+
+// The checks are the Vercel ones; only the platform's own words differ.
+function forNetlify(text: string): string {
+  return text
+    .replaceAll(VERCEL_VITE_CONFIG, NETLIFY_VITE_CONFIG)
+    .replaceAll("flisk export vercel", "flisk export netlify")
+    .replaceAll("vercel.json", "netlify.toml")
+    .replaceAll("outputDirectory", "publish")
+    .replaceAll("installCommand and buildCommand are", "the build command is")
+    .replaceAll("installCommand is", "the install step is")
+    .replaceAll("Root Directory", "base directory")
+    .replace(/Keep "Include source files[^,]*, and check/, "Check")
+    .replaceAll("Vercel", "Netlify");
+}
+
+/**
+ * A netlify.toml for one frontend resource, read by Netlify when the resource directory is the base directory.
+ * Netlify installs dependencies itself (npm unless a lock file says otherwise), so no install command is written.
+ */
+export function buildNetlifyFiles(
+  repoRoot: string,
+  resource: Resource,
+  options: RenderOptions = {},
+): NetlifyFiles {
+  let files: VercelFiles;
+  try {
+    files = buildVercelFiles(repoRoot, resource, {
+      warn: (message) => options.warn?.(forNetlify(message)),
+    });
+  } catch (error) {
+    if (!(error instanceof ExportError)) throw error;
+    throw new ExportError(forNetlify(error.message), error.hints.map(forNetlify));
+  }
+  const config = JSON.parse(files.vercelJson) as {
+    installCommand?: string;
+    buildCommand?: string;
+    outputDirectory?: string;
+    rewrites?: unknown;
+  };
+  let command = config.buildCommand && forNetlify(config.buildCommand);
+  // Without a committed Bun lock file Netlify installs with npm and may not provide Bun at all.
+  if (command && !config.installCommand?.endsWith("--frozen-lockfile")) {
+    command = command.replace(/\bbunx /g, "npx ").replace(/\bbun run /g, "npm run ");
+  }
+  const lines = ["# Written by `flisk export netlify`. Nothing was deployed."];
+  const build = [
+    command && `  command = ${JSON.stringify(command)}`,
+    config.outputDirectory && `  publish = ${JSON.stringify(config.outputDirectory)}`,
+  ].filter(Boolean) as string[];
+  if (build.length > 0) lines.push("", "[build]", ...build);
+  if (config.rewrites) {
+    // Netlify serves existing files first, so this only catches client-side routes.
+    lines.push("", "[[redirects]]", '  from = "/*"', '  to = "/index.html"', "  status = 200");
+  }
+  return {
+    netlifyToml: `${lines.join("\n")}\n`,
+    viteConfig: files.viteConfig && forNetlify(files.viteConfig),
+  };
+}

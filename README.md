@@ -52,6 +52,17 @@ Or, from a Flisk project: `flisk export render --dry-run`.
 - A re-run that would write the same file prints `already up to date` and exits 0; one that differs is refused (exit 1) unless `--force`. With two files, a refusal of either writes neither.
 - As for every command, a target file that is a symbolic link is not written through, even with `--force`.
 
+### netlify
+
+```sh
+npx @flisk-sh/flisk-export netlify [dir] --resource <name> [--out <dir>] [--dry-run] [--force]
+```
+
+- Same resources, checks and refusals as `vercel`. Writes `netlify.toml` in the resource directory, which you set as the Netlify base directory.
+- No install command: Netlify installs dependencies itself. Without a committed Bun lock file the build command uses `npm` and `npx`.
+- For the Flisk Vite scaffold it also writes `vite.config.netlify.mjs`.
+- Never deploys. No real Netlify deploy has been tested.
+
 ## Develop
 
 ```sh
