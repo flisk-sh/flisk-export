@@ -449,7 +449,7 @@ function hasNpmLockfile(dir: string, exists: Exists = existsSync): boolean {
 function isCommittable(file: string): boolean {
   if (!existsSync(file)) return false;
   // Exit 0 means ignored (a tracked file is never reported); 1 means not, and 128 means no git repository.
-  // The user'''s own `git`, found on their PATH, as `findRepoRoot` does: this runs on their machine and no shell is used.
+  // The user's own `git`, found on their PATH, as `findRepoRoot` does: this runs on their machine and no shell is used.
   return spawnSync("git", ["check-ignore", "-q", file], { cwd: dirname(file) }).status !== 0; // NOSONAR
 }
 
