@@ -1,13 +1,13 @@
 /**
- * Builds the text of a Render Blueprint (render.yaml) and a Cloudflare Workers config (wrangler.toml) from Flisk
- * service.json files.
+ * Builds the text of a Render Blueprint (render.yaml), a Cloudflare Workers config (wrangler.toml) and a Vercel
+ * project config (vercel.json) from Flisk service.json files.
  *
  * These functions only return text. Nothing here deploys, creates DNS records or calls a cloud API, and no
  * environment value is ever copied, only the names (Render asks for each value itself because of `sync: false`).
  * The one value written is the service port, which is not a secret.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Resource } from "./discover.js";
 import { ExportError } from "./errors.js";
 
@@ -637,4 +637,245 @@ export function buildWranglerToml(
     for (const name of names) lines.push(`#   ${name}`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+/** Frameworks built on Vite that have their own output and routing, so the plain Vite SPA settings would break them. */
+const VITE_META_FRAMEWORKS: readonly string[] = [
+  "@analogjs/platform",
+  "@builder.io/qwik-city",
+  "@react-router/dev",
+  "@remix-run/dev",
+  "@solidjs/start",
+  "@sveltejs/kit",
+  "@tanstack/react-start",
+  "@tanstack/solid-start",
+  "astro",
+  "next",
+  "nuxt",
+  "vike",
+  "vitepress",
+];
+
+const VITE_CONFIGS = ["js", "mjs", "cjs", "ts", "mts", "cts"].map((ext) => `vite.config.${ext}`);
+
+/** The nearest directory from `dir` up to `repoRoot`, above `dir`, that declares a package workspace. */
+function workspaceRootOf(repoRoot: string, dir: string): string | undefined {
+  let current = dir;
+  while (current !== repoRoot && dirname(current) !== current) {
+    current = dirname(current);
+    if (existsSync(join(current, "pnpm-workspace.yaml"))) return current;
+    const file = join(current, "package.json");
+    if (!existsSync(file)) continue;
+    try {
+      if (record(JSON.parse(readFileSync(file, "utf-8"))).workspaces) return current;
+    } catch {
+      // An unreadable package.json declares no workspace.
+    }
+  }
+  return undefined;
+}
+
+/** The package names found under a workspace root, so a dependency on one is seen whatever version range it uses. */
+function packageNamesUnder(dir: string, depth = 0): string[] {
+  if (depth > 5) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith(".")) {
+        return [];
+      }
+      return packageNamesUnder(join(dir, entry.name), depth + 1);
+    }
+    // The root's own package.json is not a package a member depends on.
+    if (depth === 0 || entry.name !== "package.json") return [];
+    try {
+      const name = record(JSON.parse(readFileSync(join(dir, entry.name), "utf-8"))).name;
+      return typeof name === "string" ? [name] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The `--base` and `base:` values that are not "/". Only literal values can be read. */
+function nonRootBases(scripts: readonly string[], configs: readonly string[]): string[] {
+  const found = [
+    ...scripts.flatMap((text) => [...text.matchAll(/--base(?:=|\s+)["']?([^\s"';&|]+)/g)]),
+    ...configs.flatMap((text) => [...text.matchAll(/\bbase\s*:\s*["'`]([^"'`]*)["'`]/g)]),
+  ].map((match) => match[1]);
+  return [...new Set(found)].filter((base) => base !== "/");
+}
+
+/** pnpm or yarn when the package uses one; Vercel detects those itself from the lock file. */
+function otherPackageManager(dir: string, pkg: PackageJson): string | undefined {
+  const declared = pkg.packageManager?.split("@")[0];
+  if (declared) return declared === "pnpm" || declared === "yarn" ? declared : undefined;
+  if (hasBunLockfile(dir) || hasNpmLockfile(dir)) return undefined;
+  if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+  return existsSync(join(dir, "yarn.lock")) ? "yarn" : undefined;
+}
+
+function dependsOnNames(resource: Resource): string[] {
+  const entries = resource.config.dependsOn;
+  return (Array.isArray(entries) ? entries : [])
+    .map((entry) => (typeof entry === "string" ? entry : record(entry).name))
+    .filter((name): name is string => typeof name === "string" && name !== "");
+}
+
+/** The names to set in the Vercel project: service.json `env` and `secrets.required`. Never a value. */
+export function vercelEnvNames(resource: Resource): string[] {
+  const required = record(resource.config.secrets).required;
+  const secrets = (Array.isArray(required) ? required : []).filter(
+    (name): name is string => typeof name === "string" && ENV_NAME.test(name),
+  );
+  return [...new Set([...envVarNames(resource), ...secrets])].sort();
+}
+
+/** The other export that accepts this resource, if any: neither render nor wrangler takes a type outside EXPORTABLE_TYPES. */
+function otherExportHints(resource: Resource): string[] {
+  if (!isExportable(resource)) return [];
+  const deps = readPackageJson(resource.path)?.dependencies ?? {};
+  // hono alone also runs on Node, so only the Cloudflare packages mark a Worker here.
+  const isWorker =
+    !dockerBuildOf(resource) && ("wrangler" in deps || "@cloudflare/workers-types" in deps);
+  return [
+    isWorker
+      ? "Use `flisk export wrangler` for a Cloudflare Worker"
+      : "Use `flisk export render` for a service that runs as a server",
+  ];
+}
+
+/**
+ * A vercel.json for one frontend resource, read by Vercel when the resource directory is the project Root Directory.
+ * Every key is in https://openapi.vercel.sh/vercel.json. The file holds no env name or value.
+ */
+export function buildVercelJson(
+  repoRoot: string,
+  resource: Resource,
+  options: RenderOptions = {},
+): string {
+  const warn = (message: string) => options.warn?.(`${resource.name}: ${message}`);
+  if (resource.type !== "frontend") {
+    const what = resource.type ? `a ${resource.type}` : "a resource with no appType";
+    throw new ExportError(
+      `Resource "${resource.name}" is ${what}; the Vercel export only covers frontend resources, which build to a web app`,
+      [...otherExportHints(resource), 'Set appType to "frontend" in its service.json if it is one'],
+    );
+  }
+  const pkg = readPackageJson(resource.path);
+  if (!pkg) {
+    throw new ExportError(
+      `Resource "${resource.name}" has no readable package.json, so there is nothing for Vercel to build`,
+      ["Add a package.json to the resource directory"],
+    );
+  }
+
+  const hasBuild = typeof pkg.scripts.build === "string";
+  const buildScripts = new Set<string>();
+  collectScriptWithHooks(pkg.scripts, "build", [], buildScripts);
+  const buildTexts = [...buildScripts].map((name) => String(pkg.scripts[name]));
+  const generated = [...buildScripts].find((name) =>
+    String(pkg.scripts[name]).includes(".autogenerated/"),
+  );
+  if (generated) {
+    throw new ExportError(
+      `Resource "${resource.name}" script "${generated}" uses .autogenerated/, which only \`flisk up\` writes and git ignores, so the build would fail on Vercel`,
+      [
+        "Commit your own vite.config.ts (and any other file the script needs) outside .autogenerated/",
+        'Then point the script at it, for example "build": "vite build", and run this export again',
+      ],
+    );
+  }
+
+  const workspace = workspaceRootOf(repoRoot, resource.path);
+  // A workspace member usually has no lock file of its own: the package manager is the workspace root's.
+  const ownsChoice =
+    pkg.packageManager !== undefined ||
+    [
+      "bun.lock",
+      "bun.lockb",
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+    ].some((file) => existsSync(join(resource.path, file)));
+  const pmDir = workspace && !ownsChoice ? workspace : resource.path;
+  const pmPkg = pmDir === resource.path ? pkg : (readPackageJson(pmDir) ?? pkg);
+
+  const config: Record<string, unknown> = { $schema: "https://openapi.vercel.sh/vercel.json" };
+  const isVite =
+    "vite" in pkg.dependencies && !VITE_META_FRAMEWORKS.some((n) => n in pkg.dependencies);
+  if (isVite) config.framework = "vite";
+
+  const other = otherPackageManager(pmDir, pmPkg);
+  if (other) {
+    warn(
+      `uses ${other}, so installCommand and buildCommand are left out for Vercel to detect from the lock file.`,
+    );
+  } else {
+    const commands: string[] = [];
+    if (hasBuild) collectScriptWithHooks(pkg.scripts, "build", commands, new Set());
+    const pm = selectPackageManager(pmDir, pmPkg, commands);
+    if (pm === "bun") {
+      // Vercel's documented way to pin the Bun release that installs; only an exact version can be written.
+      const pinned = /^bun@(\d+\.\d+\.\d+)(?:\+.*)?$/.exec(pmPkg.packageManager ?? "")?.[1];
+      const install = pinned ? `bunx bun@${pinned} install` : "bun install";
+      // In a workspace Bun reads only the root's lock file; a member's own would make a frozen install fail.
+      const locked = hasBunLockfile(workspace ?? pmDir);
+      config.installCommand = locked ? `${install} --frozen-lockfile` : install;
+    } else {
+      config.installCommand = "npm install";
+    }
+    if (hasBuild) config.buildCommand = `${pm} run build`;
+  }
+
+  if (isVite) {
+    config.outputDirectory = "dist";
+    const configs = VITE_CONFIGS.map((file) => join(resource.path, file))
+      .filter((file) => existsSync(file))
+      .map((file) => readFileSync(file, "utf-8"));
+    const customised = [String(pkg.scripts.build ?? ""), ...configs].some((text) =>
+      /\boutDir\b|\broot\s*:/.test(text),
+    );
+    const bases = nonRootBases(buildTexts, configs);
+    if (bases.length > 0) {
+      warn(
+        `Vite base is ${bases.map(quote).join(", ")}, not "/". Vercel serves "dist" from the site root, so asset URLs may not resolve; set base to "/" or adjust vercel.json.`,
+      );
+    }
+    if (customised) {
+      warn('the Vite config or build script sets outDir or root; check outputDirectory "dist".');
+    }
+    if (existsSync(join(resource.path, "index.html"))) {
+      // Vercel serves existing files first, so this only catches client-side routes.
+      config.rewrites = [{ source: "/(.*)", destination: "/index.html" }];
+    } else {
+      warn("no index.html in the resource directory, so no SPA rewrite was written.");
+    }
+  } else {
+    warn(
+      "not a plain Vite app, so framework, outputDirectory and SPA rewrites are left out. Check what Vercel detects.",
+    );
+  }
+
+  if (dockerBuildOf(resource)) warn("Vercel does not use the Dockerfile for this build.");
+  const members = new Set(workspace ? packageNamesUnder(workspace) : []);
+  const local = Object.entries(pkg.dependencies)
+    .filter(
+      ([name, spec]) =>
+        members.has(name) ||
+        (typeof spec === "string" && /^(workspace|file|link|portal):/.test(spec)),
+    )
+    .map(([name]) => name);
+  if (local.length > 0) {
+    warn(
+      `depends on workspace or local packages (local dependencies: ${local.join(", ")}). Keep "Include source files outside of the Root Directory in the Build Step" on, and check that those packages are built.`,
+    );
+  }
+  const dependsOn = dependsOnNames(resource);
+  if (dependsOn.length > 0) {
+    warn(
+      `dependsOn ${dependsOn.join(", ")} is not part of the Vercel project. Deploy those separately and point this app at them.`,
+    );
+  }
+  return `${JSON.stringify(config, null, 2)}\n`;
 }

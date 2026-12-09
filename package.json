@@ -1,7 +1,7 @@
 {
   "name": "@flisk-sh/flisk-export",
-  "version": "0.10.0",
-  "description": "Write a Render Blueprint (render.yaml), a Cloudflare wrangler.toml or a standalone docker-compose.yml from Flisk service.json files. Never deploys.",
+  "version": "0.11.0",
+  "description": "Write a Render Blueprint (render.yaml), a Cloudflare wrangler.toml, a Vercel vercel.json or a standalone docker-compose.yml from Flisk service.json files. Never deploys.",
   "type": "module",
   "license": "MIT",
   "bin": {

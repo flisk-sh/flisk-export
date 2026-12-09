@@ -1,8 +1,15 @@
 /**
- * `flisk-export render|wrangler`: writes a deploy file from service.json and stops there. It never deploys, never
+ * `flisk-export render|wrangler|vercel|compose`: writes a deploy file from service.json and stops there. It never deploys, never
  * creates DNS records and never calls a cloud API. The Flisk CLI runs it as `flisk export` at a pinned version.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Command, CommanderError } from "commander";
 import { buildCompose, composeProjectNames } from "./compose.js";
@@ -17,10 +24,12 @@ import { ExportError } from "./errors.js";
 import {
   assertExportable,
   buildRenderBlueprint,
+  buildVercelJson,
   buildWranglerToml,
   EXPORTABLE_TYPES,
   isExportable,
   skippedEnvNames,
+  vercelEnvNames,
 } from "./generate.js";
 
 export const NOTHING_DEPLOYED =
@@ -45,12 +54,18 @@ function emit(io: Io, filePath: string, content: string, options: EmitOptions): 
     io.out(content);
     return;
   }
+  // A file that already holds exactly this content is not hand-edited: a re-run on an unchanged project is a no-op.
+  if (existsSync(filePath) && !options.force && readFileSync(filePath, "utf-8") === content) {
+    io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
+    return;
+  }
+  // lstat, so a link whose target does not exist yet is caught too.
+  if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new ExportError(`${shown} is a symbolic link, so nothing was written through it`, [
+      "Remove the link, or pass --out <dir> to write somewhere else",
+    ]);
+  }
   if (existsSync(filePath) && !options.force) {
-    // A file that already holds exactly this content is not hand-edited: a re-run on an unchanged project is a no-op.
-    if (readFileSync(filePath, "utf-8") === content) {
-      io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
-      return;
-    }
     throw new ExportError(`${shown} already exists and was left unchanged`, [
       "Pass --force to replace it",
       "Pass --dry-run to see what would be written",
@@ -86,7 +101,9 @@ function program(io: Io): Command {
     discoverResources(projectRoot, (message) => io.err(`Warning: ${message}\n`));
 
   const cli = new Command("flisk-export")
-    .description("Write deploy files (render.yaml, wrangler.toml) from service.json; never deploys")
+    .description(
+      "Write deploy files (render.yaml, wrangler.toml, vercel.json, docker-compose.yml) from service.json; never deploys",
+    )
     .exitOverride()
     .configureOutput({ writeOut: io.out, writeErr: io.err });
 
@@ -191,6 +208,42 @@ function program(io: Io): Command {
         emit(io, join(outDir, "wrangler.toml"), content, options);
       },
     );
+
+  cli
+    .command("vercel")
+    .description("Write a vercel.json for one frontend resource from service.json; never deploys")
+    .argument("[dir]", "The Flisk project (default: the current directory)")
+    .requiredOption("--resource <name>", "The frontend resource to export")
+    .option(
+      "--out <dir>",
+      "Directory to write vercel.json in (default: the resource directory, which you set as the Vercel Root Directory)",
+    )
+    .option("--dry-run", "Print vercel.json instead of writing it", false)
+    .option("--force", "Replace an existing vercel.json", false)
+    .action((dir: string | undefined, options: EmitOptions & { resource: string }) => {
+      const projectRoot = root(dir);
+      const resource = findResource(discover(projectRoot), options.resource);
+      const repoRoot = findRepoRoot(projectRoot);
+      const content = buildVercelJson(repoRoot, resource, {
+        warn: (message) => io.err(`Warning: ${message}\n`),
+      });
+      warnSkippedEnv(io, [resource]);
+      const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : resource.path;
+      emit(io, join(outDir, "vercel.json"), content, options);
+      if (outDir !== resource.path) {
+        io.err(
+          "Warning: Vercel reads vercel.json from the Root Directory only; copy this file there.\n",
+        );
+      }
+      const names = vercelEnvNames(resource);
+      if (names.length > 0) {
+        io.err(
+          `Set these environment variables in the Vercel project (names only; vercel.json does not hold them): ${names.join(", ")}\n`,
+        );
+      }
+      const rootDirectory = relative(repoRoot, resource.path) || ".";
+      io.err(`Set the Vercel project Root Directory to: ${rootDirectory}\n`);
+    });
 
   for (const sub of cli.commands) {
     sub.exitOverride().configureOutput({ writeOut: io.out, writeErr: io.err });
