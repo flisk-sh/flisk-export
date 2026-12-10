@@ -578,6 +578,21 @@ describe("flisk-export compose", () => {
     "services/a/web": { appName: "web", appType: "bring-your-own", image: "nginx" },
   };
 
+  it("names the actual Compose file in both a dry run and a written export", async () => {
+    const root = project(files);
+    const pathWithSpaces = "custom output";
+    const args = ["compose", root, "--out", pathWithSpaces];
+    const command = "docker compose --env-file .env -f 'custom output/docker-compose.yml' up -d";
+    const dry = await run([...args, "--dry-run"], root);
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain(command);
+    expect(fs.existsSync(path.join(root, pathWithSpaces))).toBe(false);
+    expect((await run(args, root)).code).toBe(0);
+    expect(
+      fs.readFileSync(path.join(root, pathWithSpaces, "docker-compose.yml"), "utf-8"),
+    ).toContain(command);
+  });
+
   it("leaves an identical file alone and exits 0 on a re-run", async () => {
     const root = project(files);
     const first = await run(["compose", root], root);
