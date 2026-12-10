@@ -165,7 +165,7 @@ function quote(value: string): string {
   return JSON.stringify(value);
 }
 
-function relPath(from: string, to: string): string {
+export function relPath(from: string, to: string): string {
   return relative(from, to).split(sep).join("/");
 }
 
@@ -175,7 +175,7 @@ function repoPath(repoRoot: string, absolute: string): string {
   return rel ? `./${rel}` : ".";
 }
 
-interface PackageJson {
+export interface PackageJson {
   main?: string;
   packageManager?: string;
   engines?: Record<string, unknown>;
@@ -189,7 +189,7 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function readPackageJson(dir: string): PackageJson | null {
+export function readPackageJson(dir: string): PackageJson | null {
   const file = join(dir, "package.json");
   if (!existsSync(file)) return null;
   let parsed: unknown;
@@ -209,7 +209,7 @@ function readPackageJson(dir: string): PackageJson | null {
   };
 }
 
-function dockerBuildOf(resource: Resource): { context: string; dockerfile: string } | null {
+export function dockerBuildOf(resource: Resource): { context: string; dockerfile: string } | null {
   const { buildContext, dockerfile: declared } = resource.config;
   const context = resolve(resource.path, typeof buildContext === "string" ? buildContext : ".");
   const dockerfile = resolve(context, typeof declared === "string" ? declared : "Dockerfile");
@@ -217,7 +217,7 @@ function dockerBuildOf(resource: Resource): { context: string; dockerfile: strin
 }
 
 /** The prebuilt image in service.json, when it names one as a string. */
-function imageOf(resource: Resource): string | undefined {
+export function imageOf(resource: Resource): string | undefined {
   const image = resource.config.image;
   return typeof image === "string" && image.trim() ? image : undefined;
 }
