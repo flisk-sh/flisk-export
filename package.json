@@ -20,7 +20,7 @@
   },
   "scripts": {
     "prepare": "npm run build",
-    "build": "tsc --project tsconfig.build.json && chmod +x dist/cli.js",
+    "build": "tsc --project tsconfig.build.json && node scripts/mark-cli-executable.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "test": "vitest run",
