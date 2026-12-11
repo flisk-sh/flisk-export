@@ -627,6 +627,11 @@ function renderService(
 
 export interface RenderOptions {
   warn?: (message: string) => void;
+  /**
+   * Called for each resource that cannot be built, whose block is then left out instead of throwing its
+   * ExportError. Only the all-resources export passes this; a single-resource export keeps throwing (#585).
+   */
+  skip?: (resource: Resource, error: ExportError) => void;
 }
 
 /**
@@ -655,9 +660,18 @@ export function buildRenderBlueprint(
     "# Render asks for every envVars value marked sync: false; no secret value is in this file.",
     "services:",
   ];
-  const blocks = resources.flatMap((resource) =>
-    renderService(repoRoot, resource, dataNames, warnings),
-  );
+  const blocks: string[] = [];
+  for (const resource of resources) {
+    try {
+      blocks.push(...renderService(repoRoot, resource, dataNames, warnings));
+    } catch (error) {
+      if (options.skip && error instanceof ExportError) {
+        options.skip(resource, error);
+        continue;
+      }
+      throw error;
+    }
+  }
   for (const warning of warnings) options.warn?.(warning);
   return `${[...header, ...blocks].join("\n")}\n`;
 }
