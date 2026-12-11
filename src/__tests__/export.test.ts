@@ -333,6 +333,25 @@ describe("flisk-export render", () => {
     expect(listTree(root)).toEqual(before);
   });
 
+  it.each([false, true])(
+    "honors absolute (case %s) and relative Render output paths",
+    async (absolute) => {
+      const root = exportProject();
+      const out = absolute ? path.join(fs.realpathSync(root), "deploy") : "deploy";
+      const file = path.join(out, "render.yaml");
+      const args = ["render", "--resource", "gateway", "--out", out];
+      const dryRun = await run([...args, "--dry-run"], root);
+      expect(dryRun.status).toBe(0);
+      expect(dryRun.stdout).toContain(`Dry run - would write ${file} (`);
+      expect(fs.existsSync(path.join(root, "deploy"))).toBe(false);
+
+      const written = await run(args, root);
+      expect(written.status).toBe(0);
+      expect(written.stdout).toContain(`Wrote ${file}.`);
+      expect(fs.existsSync(path.join(root, "deploy", "render.yaml"))).toBe(true);
+    },
+  );
+
   it("refuses to replace an existing render.yaml unless --force", async () => {
     const root = exportProject();
     const file = path.join(root, "render.yaml");

@@ -10,7 +10,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Command, CommanderError } from "commander";
 import { buildCompose, composeProjectNames } from "./compose.js";
 import {
@@ -57,7 +57,10 @@ interface EmitOptions {
  * first, so a refusal leaves neither written.
  */
 function plan(io: Io, filePath: string, content: string, options: EmitOptions): () => void {
-  const shown = relative(realDir(io.cwd), filePath) || filePath;
+  const shown =
+    options.out && isAbsolute(options.out)
+      ? filePath
+      : relative(realDir(io.cwd), filePath) || filePath;
   if (options.dryRun) {
     return () => {
       io.out(`Dry run - would write ${shown} (nothing written, nothing deployed):\n\n`);
