@@ -34,3 +34,14 @@ describe("README intro and vercel section", () => {
     expect(vercel).toContain("`VITE_*`");
   });
 });
+
+describe("README sevalla section", () => {
+  it("is named in the intro and says values become sensitive variables", () => {
+    expect(readme.split("\n## Use\n")[0]).toContain("Sevalla");
+    const sevalla = readme.split("\n### sevalla\n")[1]?.split("\n## ")[0];
+    expect(sevalla).toMatch(/^npx @flisk-sh\/flisk-export sevalla \[dir\]/m);
+    expect(sevalla).toContain('version = "~> 1.2"');
+    expect(sevalla).toContain("`sensitive` Terraform variable with no default");
+    expect(sevalla).toContain("Warning: skipped <name> (<appType>):");
+  });
+});
