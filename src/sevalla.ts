@@ -321,6 +321,20 @@ export function buildSevallaFiles(
     }
   }
   assertUniqueDeployNames([...apps, ...databases]);
+  // Distinct deploy names can still share a Terraform identifier (`1` and `r-1` both become `r_1`), which would emit
+  // two blocks with one address.
+  const idents = new Map<string, string>();
+  for (const resource of [...apps, ...databases]) {
+    const id = ident(resource);
+    const other = idents.get(id);
+    if (other !== undefined) {
+      throw new ExportError(
+        `Resources "${other}" and "${resource.name}" both become the Terraform name "${id}"`,
+        ["Rename one of them (appName in service.json)", "Or export one with --resource <name>"],
+      );
+    }
+    idents.set(id, resource.name);
+  }
 
   const variables: Variable[] = [
     {
@@ -383,6 +397,18 @@ export function buildSevallaFiles(
     'data "sevalla_clusters" "all" {}',
   ];
   if (databases.length > 0) main.push('data "sevalla_database_resource_types" "all" {}');
+  // Every block's address, so two that would share one are refused instead of written.
+  const addresses = new Set<string>();
+  const header = (type: string, label: string): string => {
+    const address = `${type}.${label}`;
+    if (addresses.has(address)) {
+      throw new ExportError(`Two values both become the Terraform resource "${address}"`, [
+        "Rename one of the resources (appName in service.json) or env names, or export one with --resource <name>",
+      ]);
+    }
+    addresses.add(address);
+    return `resource "${type}" ${hcl(label)} {`;
+  };
   const locals: [string, string][] = [
     [
       "cluster_id",
@@ -422,7 +448,7 @@ export function buildSevallaFiles(
     ];
     if (!engine.keyValue) pairs.push(["db_user", hcl(dbUser(database))]);
     pairs.push(["db_password", `var.${id}__db_password`]);
-    main.push("", `resource "sevalla_database" ${hcl(id)} {`, ...attrs(pairs), "}");
+    main.push("", header("sevalla_database", id), ...attrs(pairs), "}");
   }
 
   for (const app of apps) {
@@ -459,7 +485,7 @@ export function buildSevallaFiles(
         pairs.push(["build_type", '"railpack"'], ["build_path", hcl(repoRel(repoRoot, app.path))]);
       }
     }
-    main.push("", `resource "sevalla_application" ${hcl(id)} {`, ...attrs(pairs), "}");
+    main.push("", header("sevalla_application", id), ...attrs(pairs), "}");
 
     const port = servicePort(app);
     if (port !== undefined && port !== SEVALLA_DEFAULT_PORT) {
@@ -490,7 +516,7 @@ export function buildSevallaFiles(
       const label = `${id}__${db}`;
       main.push(
         "",
-        `resource "sevalla_database_internal_connection" ${hcl(label)} {`,
+        header("sevalla_database_internal_connection", label),
         ...attrs([
           ["database_id", `sevalla_database.${db}.id`],
           ["target_id", `sevalla_application.${id}.id`],
@@ -502,7 +528,9 @@ export function buildSevallaFiles(
       if (env === "") continue;
       const engine = engineOf(database) as Engine;
       const ref = `sevalla_database.${db}`;
-      const password = interp(`urlencode(var.${db}__db_password)`);
+      // urlencode() is form encoding: a space becomes `+`, which URL userinfo keeps as a literal plus. A literal `+` is
+      // already `%2B` by then, so every `+` left is a space and becomes `%20`.
+      const password = interp(`replace(urlencode(var.${db}__db_password), "+", "%20")`);
       const host = `${interp(`${ref}.internal_hostname`)}:${interp(`${ref}.internal_port`)}`;
       const scheme =
         engine.type === "postgresql" ? "postgres" : engine.keyValue ? "redis" : "mysql";
@@ -512,7 +540,7 @@ export function buildSevallaFiles(
       const envLabel = `${id}__${env}`;
       main.push(
         "",
-        `resource "sevalla_application_environment_variable" ${hcl(envLabel)} {`,
+        header("sevalla_application_environment_variable", envLabel),
         ...attrs([
           ["application_id", `sevalla_application.${id}.id`],
           ["key", hcl(env)],
@@ -532,7 +560,7 @@ export function buildSevallaFiles(
       });
       main.push(
         "",
-        `resource "sevalla_application_environment_variable" ${hcl(variable)} {`,
+        header("sevalla_application_environment_variable", variable),
         ...attrs([
           ["application_id", `sevalla_application.${id}.id`],
           ["key", hcl(name)],
@@ -546,7 +574,7 @@ export function buildSevallaFiles(
     main.push(
       "",
       "# Creating an application does not build it: this starts its first deployment, once its variables are set.",
-      `resource "sevalla_application_deployment" ${hcl(id)} {`,
+      header("sevalla_application_deployment", id),
       ...attrs([
         ["application_id", `sevalla_application.${id}.id`],
         ["is_restart", "false"],
