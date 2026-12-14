@@ -1,6 +1,6 @@
 # flisk-export
 
-Write a Render Blueprint (`render.yaml`), a Cloudflare `wrangler.toml`, a Vercel `vercel.json`, a `netlify.toml`, Terraform for [Sevalla](#sevalla) or a standalone `docker-compose.yml` ([Compose](#compose)) from the `service.json` files of a [Flisk](https://github.com/flisk-sh/flisk) project.
+Write a Render Blueprint (`render.yaml`), a Cloudflare `wrangler.toml`, a Vercel `vercel.json`, a `netlify.toml`, Terraform for [Sevalla](#sevalla) or a standalone `docker-compose.yml` ([Compose](#compose)) from the `service.json` files of a [Flisk](https://github.com/flisk-sh/flisk-cli) project.
 
 It writes files only. It never deploys, never creates DNS records, never calls a cloud API, and writes environment variable **names**, never values. The Flisk CLI runs it at a pinned version as `flisk export`.
 
