@@ -50,7 +50,7 @@ jobs:
 
       - name: Install from the lockfile and verify
         run: |
-          bun install --frozen-lockfile
+          bun install --ignore-scripts --frozen-lockfile
           bun run typecheck
           bun run lint
           bun run test
