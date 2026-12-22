@@ -46,7 +46,7 @@ jobs:
 
       # Trusted publishing needs npm CLI >= 11.5.1 and Node >= 22.14.
       - name: Install a trusted-publishing-capable npm CLI
-        run: npm install --global npm@12.2.0
+        run: npm install --ignore-scripts --global npm@12.2.0
 
       - name: Install from the lockfile and verify
         run: |
