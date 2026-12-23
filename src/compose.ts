@@ -6,7 +6,7 @@
  * functions only return text; nothing here starts a container, deploys or calls an API.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { Resource } from "./discover.js";
 import { ExportError } from "./errors.js";
 
@@ -97,10 +97,10 @@ function composeFileArgument(projectRoot: string, outDir: string): string {
   return `'${file.replaceAll("'", "'\\''")}'`;
 }
 
-/** A host path written for a Compose file in `outDir`: `./x` for children, `../x` for parents. */
+/** A path relative to `outDir`, with an absolute fallback when Windows volumes differ. */
 function hostPath(outDir: string, absolute: string): string {
   const rel = relPath(outDir, absolute);
-  return rel.startsWith(".") ? rel : `./${rel}`;
+  return isAbsolute(rel) || rel.startsWith(".") ? rel : `./${rel}`;
 }
 
 function isNamedVolume(source: string): boolean {

@@ -1,13 +1,14 @@
 /**
- * Builds the text of a Render Blueprint (render.yaml) and a Cloudflare Workers config (wrangler.toml) from Flisk
- * service.json files.
+ * Builds the text of a Render Blueprint (render.yaml), a Cloudflare Workers config (wrangler.toml) and a Vercel
+ * project config (vercel.json) from Flisk service.json files.
  *
  * These functions only return text. Nothing here deploys, creates DNS records or calls a cloud API, and no
  * environment value is ever copied, only the names (Render asks for each value itself because of `sync: false`).
  * The one value written is the service port, which is not a secret.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Resource } from "./discover.js";
 import { ExportError } from "./errors.js";
 
@@ -19,6 +20,26 @@ export const EXPORTABLE_TYPES: readonly string[] = [
   "mcp",
   "bring-your-own",
 ];
+
+/**
+ * The appTypes that hold data and never serve HTTP, so they are left out of a Blueprint. A service that names one
+ * in dependsOn still reads its connection string from the environment, which is why the Blueprint lists
+ * DATABASE_URL for it.
+ */
+const DATA_RESOURCE_TYPES: readonly string[] = ["database", "migrator"];
+
+/**
+ * The dependsOn names that mean the shared platform Postgres even when the project declares no `database`
+ * resource, the same names the Flisk CLI accepts in shared-platform-postgres.ts.
+ */
+const SHARED_POSTGRES_NAMES: readonly string[] = ["postgres", "database-management"];
+
+/** The manual step a skipped appType needs on Render, when Render has a place for it at all. */
+const SKIPPED_TYPE_ADVICE: Record<string, string> = {
+  database: "add a Render Postgres (databases:) and set DATABASE_URL on the services that read it",
+  migrator: "run it as a preDeployCommand or a one-off job",
+  worker: "add it as a Render background worker (type: worker)",
+};
 
 /** Health check path a service gets when service.json sets none (the same default the Flisk healthcheck uses). */
 export const DEFAULT_HEALTH_CHECK_PATH = "/health";
@@ -74,6 +95,62 @@ export function skippedEnvNames(resource: Resource): string[] {
     .sort();
 }
 
+/** The name of one dependsOn entry: the string itself, or `name` of a `{ name, condition }` object. */
+function dependsOnEntryName(entry: unknown): string | null {
+  if (typeof entry === "string") return entry;
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const name = (entry as { name?: unknown }).name;
+    if (typeof name === "string" && name !== "") return name;
+  }
+  return null;
+}
+
+/** Every dependency name a service declares: `dependsOn`, plus the deprecated `dependencies` spelling. */
+export function dependsOnNames(config: Record<string, unknown>): string[] {
+  const names: string[] = [];
+  for (const key of ["dependsOn", "dependencies"] as const) {
+    const value = config[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) {
+      const name = dependsOnEntryName(entry);
+      if (name !== null) names.push(name);
+    }
+  }
+  return [...new Set(names)];
+}
+
+/** The names of the project's data resources, which a service can name in dependsOn. */
+function dataResourceNames(resources: readonly Resource[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const resource of resources) {
+    if (resource.type !== undefined && DATA_RESOURCE_TYPES.includes(resource.type)) {
+      names.add(resource.name);
+    }
+  }
+  return names;
+}
+
+/**
+ * True when the service names a data resource or the shared Postgres in dependsOn, which is when the Flisk runtime
+ * hands it DATABASE_URL. The Blueprint lists the name so Render asks for the value; nothing here derives a URL.
+ */
+function readsDatabaseUrl(resource: Resource, dataNames: ReadonlySet<string>): boolean {
+  return dependsOnNames(resource.config).some(
+    (name) => dataNames.has(name) || SHARED_POSTGRES_NAMES.includes(name),
+  );
+}
+
+/**
+ * What to tell the user about a resource the export leaves out: the step still needed on Render, or why there is
+ * none. A resource with no appType is told to set one first.
+ */
+export function skippedResourceAdvice(resource: Resource): string {
+  if (resource.type === undefined) {
+    return "set appType in its service.json; only resources that serve HTTP are exported";
+  }
+  return SKIPPED_TYPE_ADVICE[resource.type] ?? "it does not serve HTTP, so it is not exported";
+}
+
 /** The port service.json declares, or undefined. */
 export function servicePort(resource: Resource): number | undefined {
   const port = resource.config.port;
@@ -88,7 +165,7 @@ function quote(value: string): string {
   return JSON.stringify(value);
 }
 
-function relPath(from: string, to: string): string {
+export function relPath(from: string, to: string): string {
   return relative(from, to).split(sep).join("/");
 }
 
@@ -98,7 +175,7 @@ function repoPath(repoRoot: string, absolute: string): string {
   return rel ? `./${rel}` : ".";
 }
 
-interface PackageJson {
+export interface PackageJson {
   main?: string;
   packageManager?: string;
   engines?: Record<string, unknown>;
@@ -112,7 +189,7 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function readPackageJson(dir: string): PackageJson | null {
+export function readPackageJson(dir: string): PackageJson | null {
   const file = join(dir, "package.json");
   if (!existsSync(file)) return null;
   let parsed: unknown;
@@ -132,7 +209,7 @@ function readPackageJson(dir: string): PackageJson | null {
   };
 }
 
-function dockerBuildOf(resource: Resource): { context: string; dockerfile: string } | null {
+export function dockerBuildOf(resource: Resource): { context: string; dockerfile: string } | null {
   const { buildContext, dockerfile: declared } = resource.config;
   const context = resolve(resource.path, typeof buildContext === "string" ? buildContext : ".");
   const dockerfile = resolve(context, typeof declared === "string" ? declared : "Dockerfile");
@@ -140,7 +217,7 @@ function dockerBuildOf(resource: Resource): { context: string; dockerfile: strin
 }
 
 /** The prebuilt image in service.json, when it names one as a string. */
-function imageOf(resource: Resource): string | undefined {
+export function imageOf(resource: Resource): string | undefined {
   const image = resource.config.image;
   return typeof image === "string" && image.trim() ? image : undefined;
 }
@@ -169,9 +246,15 @@ export function isExportable(resource: Resource): boolean {
 export function assertExportable(resource: Resource): void {
   if (isExportable(resource)) return;
   const what = resource.type ? `a ${resource.type}` : "a resource with no appType";
+  const hints = [`Exported types: ${EXPORTABLE_TYPES.join(", ")}`];
+  const advice =
+    resource.type === undefined
+      ? "Set appType in its service.json"
+      : SKIPPED_TYPE_ADVICE[resource.type];
+  if (advice !== undefined) hints.push(`${advice.charAt(0).toUpperCase()}${advice.slice(1)}`);
   throw new ExportError(
     `Resource "${resource.name}" is ${what}, which does not serve HTTP, so it is not exported`,
-    [`Exported types: ${EXPORTABLE_TYPES.join(", ")}`, "Set appType in its service.json"],
+    hints,
   );
 }
 
@@ -351,22 +434,33 @@ function executedLifecycleCommands(pkg: PackageJson, hasBuild: boolean): string[
   return commands;
 }
 
-function hasBunLockfile(dir: string): boolean {
-  return existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"));
+/** How a file is looked up: on disk, or as a git checkout would see it. */
+type Exists = (file: string) => boolean;
+
+function hasBunLockfile(dir: string, exists: Exists = existsSync): boolean {
+  return exists(join(dir, "bun.lock")) || exists(join(dir, "bun.lockb"));
 }
 
-function hasNpmLockfile(dir: string): boolean {
-  return existsSync(join(dir, "package-lock.json")) || existsSync(join(dir, "npm-shrinkwrap.json"));
+function hasNpmLockfile(dir: string, exists: Exists = existsSync): boolean {
+  return exists(join(dir, "package-lock.json")) || exists(join(dir, "npm-shrinkwrap.json"));
+}
+
+/** Whether the file exists and git does not ignore it, which is what a build from a git checkout sees. */
+function isCommittable(file: string): boolean {
+  if (!existsSync(file)) return false;
+  // Exit 0 means ignored (a tracked file is never reported); 1 means not, and 128 means no git repository.
+  // The user's own `git`, found on their PATH, as `findRepoRoot` does: this runs on their machine and no shell is used.
+  return spawnSync("git", ["check-ignore", "-q", file], { cwd: dirname(file) }).status !== 0; // NOSONAR
 }
 
 function isBunPackageManager(pkg: PackageJson): boolean {
   return pkg.packageManager === "bun" || Boolean(pkg.packageManager?.startsWith("bun@"));
 }
 
-function isExplicitNpmConfig(dir: string, pkg: PackageJson): boolean {
+function isExplicitNpmConfig(dir: string, pkg: PackageJson, exists: Exists = existsSync): boolean {
   if (pkg.packageManager === "npm" || pkg.packageManager?.startsWith("npm@")) return true;
-  if (isBunPackageManager(pkg) || hasBunLockfile(dir)) return false;
-  if (hasNpmLockfile(dir)) return true;
+  if (isBunPackageManager(pkg) || hasBunLockfile(dir, exists)) return false;
+  if (hasNpmLockfile(dir, exists)) return true;
   return typeof pkg.engines?.npm === "string" && typeof pkg.engines?.bun !== "string";
 }
 
@@ -374,10 +468,11 @@ function selectPackageManager(
   dir: string,
   pkg: PackageJson,
   invokedCommands: readonly string[],
+  exists: Exists = existsSync,
 ): "bun" | "npm" {
   if (isBunPackageManager(pkg)) return "bun";
-  if (pkg.packageManager || isExplicitNpmConfig(dir, pkg)) return "npm";
-  if (hasBunLockfile(dir)) return "bun";
+  if (pkg.packageManager || isExplicitNpmConfig(dir, pkg, exists)) return "npm";
+  if (hasBunLockfile(dir, exists)) return "bun";
   if (invokedCommands.some((cmd) => cmd === "bun" || cmd === "bunx")) return "bun";
   return "npm";
 }
@@ -433,7 +528,12 @@ function extractBunVersion(pkg: PackageJson): string | null {
 }
 
 /** One service block of a Render Blueprint, indented for the `services:` list. */
-function renderService(repoRoot: string, resource: Resource, warnings: string[]): string[] {
+function renderService(
+  repoRoot: string,
+  resource: Resource,
+  dataNames: ReadonlySet<string>,
+  warnings: string[],
+): string[] {
   assertExportable(resource);
   const lines = ["  - type: web", `    name: ${quote(deployName(resource.name))}`];
   const docker = dockerBuildOf(resource);
@@ -509,6 +609,10 @@ function renderService(repoRoot: string, resource: Resource, warnings: string[])
   const names = envVarNames(resource).filter(
     (name) => (port === undefined || name !== "PORT") && (!bunVersion || name !== "BUN_VERSION"),
   );
+  if (readsDatabaseUrl(resource, dataNames) && !names.includes("DATABASE_URL")) {
+    names.push("DATABASE_URL");
+    names.sort((a, b) => a.localeCompare(b));
+  }
   const hasEnvVars = port !== undefined || bunVersion !== null || names.length > 0;
   if (hasEnvVars) {
     lines.push("    envVars:");
@@ -523,26 +627,51 @@ function renderService(repoRoot: string, resource: Resource, warnings: string[])
 
 export interface RenderOptions {
   warn?: (message: string) => void;
+  /**
+   * Called for each resource that cannot be built, whose block is then left out instead of throwing its
+   * ExportError. Only the all-resources export passes this; a single-resource export keeps throwing (#585).
+   */
+  skip?: (resource: Resource, error: ExportError) => void;
 }
 
 /**
  * A Render Blueprint for the given resources. `repoRoot` is the git repository root, which Render reads every path
- * against. Every env var is listed by name with `sync: false`, never a value.
+ * against. Every env var is listed by name with `sync: false`, never a value. `catalog` is every discovered
+ * resource, exported or not, so a dependsOn on a database or migrator adds the DATABASE_URL name the service reads
+ * locally; it defaults to `resources` for callers that already filtered.
  */
 export function buildRenderBlueprint(
   repoRoot: string,
   resources: readonly Resource[],
-  options: RenderOptions = {},
+  optionsOrCatalog: RenderOptions | readonly Resource[] = {},
+  catalogArgument?: readonly Resource[],
 ): string {
   assertUniqueDeployNames(resources);
+  const catalogFromThird = Array.isArray(optionsOrCatalog)
+    ? (optionsOrCatalog as readonly Resource[])
+    : undefined;
+  const options = catalogFromThird ? {} : (optionsOrCatalog as RenderOptions);
+  const catalog = catalogFromThird ?? catalogArgument ?? resources;
   const warnings: string[] = [];
+  const dataNames = dataResourceNames(catalog);
   const header = [
     "# Render Blueprint written by `flisk export render` from service.json. Nothing was deployed.",
     "# Review it, commit it at the root of the git repository, then on render.com: New -> Blueprint.",
     "# Render asks for every envVars value marked sync: false; no secret value is in this file.",
     "services:",
   ];
-  const blocks = resources.flatMap((resource) => renderService(repoRoot, resource, warnings));
+  const blocks: string[] = [];
+  for (const resource of resources) {
+    try {
+      blocks.push(...renderService(repoRoot, resource, dataNames, warnings));
+    } catch (error) {
+      if (options.skip && error instanceof ExportError) {
+        options.skip(resource, error);
+        continue;
+      }
+      throw error;
+    }
+  }
   for (const warning of warnings) options.warn?.(warning);
   return `${[...header, ...blocks].join("\n")}\n`;
 }
@@ -637,4 +766,449 @@ export function buildWranglerToml(
     for (const name of names) lines.push(`#   ${name}`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+/** Frameworks built on Vite that have their own output and routing, so the plain Vite SPA settings would break them. */
+const VITE_META_FRAMEWORKS: readonly string[] = [
+  "@analogjs/platform",
+  "@builder.io/qwik-city",
+  "@react-router/dev",
+  "@remix-run/dev",
+  "@solidjs/start",
+  "@sveltejs/kit",
+  "@tanstack/react-start",
+  "@tanstack/solid-start",
+  "astro",
+  "next",
+  "nuxt",
+  "vike",
+  "vitepress",
+];
+
+const VITE_CONFIGS = ["js", "mjs", "cjs", "ts", "mts", "cts"].map((ext) => `vite.config.${ext}`);
+
+/** The nearest directory from `dir` up to `repoRoot`, above `dir`, that declares a package workspace. */
+function workspaceRootOf(
+  repoRoot: string,
+  dir: string,
+  exists: Exists = existsSync,
+): string | undefined {
+  let current = dir;
+  while (current !== repoRoot && dirname(current) !== current) {
+    current = dirname(current);
+    if (exists(join(current, "pnpm-workspace.yaml"))) return current;
+    const file = join(current, "package.json");
+    if (!exists(file)) continue;
+    try {
+      if (record(JSON.parse(readFileSync(file, "utf-8"))).workspaces) return current;
+    } catch {
+      // An unreadable package.json declares no workspace.
+    }
+  }
+  return undefined;
+}
+
+/** The package names found under a workspace root, so a dependency on one is seen whatever version range it uses. */
+function packageNamesUnder(dir: string, depth = 0): string[] {
+  if (depth > 5) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith(".")) {
+        return [];
+      }
+      return packageNamesUnder(join(dir, entry.name), depth + 1);
+    }
+    // The root's own package.json is not a package a member depends on.
+    if (depth === 0 || entry.name !== "package.json") return [];
+    try {
+      const name = record(JSON.parse(readFileSync(join(dir, entry.name), "utf-8"))).name;
+      return typeof name === "string" ? [name] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The `--base` and `base:` values that are not "/". Only literal values can be read. */
+function nonRootBases(scripts: readonly string[], configs: readonly string[]): string[] {
+  const found = [
+    ...scripts.flatMap((text) => [...text.matchAll(/--base(?:=|\s+)["']?([^\s"';&|]+)/g)]),
+    ...configs.flatMap((text) => [...text.matchAll(/\bbase\s*:\s*["'`]([^"'`]*)["'`]/g)]),
+  ].map((match) => match[1]);
+  return [...new Set(found)].filter((base) => base !== "/");
+}
+
+/** pnpm or yarn when the package uses one; Vercel detects those itself from the lock file. */
+function otherPackageManager(dir: string, pkg: PackageJson): string | undefined {
+  const declared = pkg.packageManager?.split("@")[0];
+  if (declared) return declared === "pnpm" || declared === "yarn" ? declared : undefined;
+  if (hasBunLockfile(dir, isCommittable) || hasNpmLockfile(dir, isCommittable)) return undefined;
+  if (isCommittable(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+  return isCommittable(join(dir, "yarn.lock")) ? "yarn" : undefined;
+}
+
+function vercelDependsOnNames(resource: Resource): string[] {
+  const entries = resource.config.dependsOn;
+  return (Array.isArray(entries) ? entries : [])
+    .map((entry) => (typeof entry === "string" ? entry : record(entry).name))
+    .filter((name): name is string => typeof name === "string" && name !== "");
+}
+
+/** The names to set in the Vercel project: service.json `env` and `secrets.required`. Never a value. */
+export function vercelEnvNames(resource: Resource): string[] {
+  const required = record(resource.config.secrets).required;
+  const secrets = (Array.isArray(required) ? required : []).filter(
+    (name): name is string => typeof name === "string" && ENV_NAME.test(name),
+  );
+  return [...new Set([...envVarNames(resource), ...secrets])].sort((x, y) => x.localeCompare(y));
+}
+
+/** The other export that accepts this resource, if any: neither render nor wrangler takes a type outside EXPORTABLE_TYPES. */
+function otherExportHints(resource: Resource): string[] {
+  if (!isExportable(resource)) return [];
+  const deps = readPackageJson(resource.path)?.dependencies ?? {};
+  // hono alone also runs on Node, so only the Cloudflare packages mark a Worker here.
+  const isWorker =
+    !dockerBuildOf(resource) && ("wrangler" in deps || "@cloudflare/workers-types" in deps);
+  return [
+    isWorker
+      ? "Use `flisk export wrangler` for a Cloudflare Worker"
+      : "Use `flisk export render` for a service that runs as a server",
+  ];
+}
+
+/** The build config `flisk up` writes, which Flisk's default frontend scaffold builds with. */
+const GENERATED_BUILD_CONFIG = ".autogenerated/vite.config.build.autogenerated.ts";
+const SCAFFOLD_BUILD =
+  /^(?:(tsc(?: --noEmit)?) && )?vite build --config \.autogenerated\/vite\.config\.build\.autogenerated\.ts$/;
+// The whole script must be the guard, so a prebuild that does anything else is never skipped.
+const SCAFFOLD_GUARD =
+  /^bun -e 'if\(!require\("fs"\)\.existsSync\("\.autogenerated\/vite\.config\.build\.autogenerated\.ts"\)\)\{console\.error\("[^"'\\]*"\);process\.exit\(1\)\}'$/;
+
+/** The file name of the committed Vite config that replaces the generated one on Vercel. */
+export const VERCEL_VITE_CONFIG = "vite.config.vercel.mjs";
+
+/** The Vite plugin of each Flisk frontend framework, as in the engine's generators/vite/frameworks/*.star. */
+const FRAMEWORK_PLUGINS: Record<string, { name?: string; load?: string; call?: string }> = {
+  react: {
+    name: "@vitejs/plugin-react",
+    load: 'import react from "@vitejs/plugin-react";',
+    call: "react()",
+  },
+  vue: { name: "@vitejs/plugin-vue", load: 'import vue from "@vitejs/plugin-vue";', call: "vue()" },
+  svelte: {
+    name: "@sveltejs/vite-plugin-svelte",
+    load: 'import { svelte } from "@sveltejs/vite-plugin-svelte";',
+    call: "svelte()",
+  },
+  preact: {
+    name: "@preact/preset-vite",
+    load: 'import preact from "@preact/preset-vite";',
+    call: "preact()",
+  },
+  solid: {
+    name: "vite-plugin-solid",
+    load: 'import solid from "vite-plugin-solid";',
+    call: "solid()",
+  },
+  qwik: {
+    name: "@builder.io/qwik",
+    load: 'import { qwikVite } from "@builder.io/qwik/optimizer";',
+    call: "qwikVite({ csr: true })",
+  },
+  lit: {},
+  vanilla: {},
+};
+FRAMEWORK_PLUGINS["tanstack-router"] = FRAMEWORK_PLUGINS.react;
+
+function viteConfigText(plugin: { load?: string; call?: string }): string {
+  return `${[
+    "// Written by `flisk export vercel`. It stands in for the git-ignored Vite config that `flisk up` writes.",
+    'import { fileURLToPath } from "node:url";',
+    ...(plugin.load ? [plugin.load] : []),
+    'import { defineConfig } from "vite";',
+    "",
+    "export default defineConfig({",
+    '  base: "/",',
+    `  plugins: [${plugin.call ?? ""}],`,
+    '  define: { global: "globalThis" },',
+    '  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },',
+    "});",
+  ].join("\n")}\n`;
+}
+
+/** A source, HTML or tsconfig file that needs something only `flisk up` writes, relative to the resource. */
+function usesGeneratedFiles(dir: string): string | undefined {
+  const imports = /(?:\bfrom|\bimport)\s*(?:\(\s*)?["'][^"'\n]*(?:@\/|\.)autogenerated\b/;
+  const sources = existsSync(join(dir, "src"))
+    ? readdirSync(join(dir, "src"), { recursive: true, encoding: "utf-8" })
+        .filter((file) => /\.(?:[cm]?[jt]sx?|vue|svelte)$/.test(file))
+        .map((file) => join("src", file))
+    : [];
+  const checks: [string, RegExp][] = [
+    ...sources.map((file): [string, RegExp] => [file, imports]),
+    ["index.html", /\.autogenerated\//],
+    ["tsconfig.json", /"extends"\s*:[^\n]*\.autogenerated\//],
+  ];
+  return checks.find(([file, pattern]) => {
+    const path = join(dir, file);
+    return existsSync(path) && pattern.test(readFileSync(path, "utf-8"));
+  })?.[0];
+}
+
+export interface VercelFiles {
+  vercelJson: string;
+  /** VERCEL_VITE_CONFIG for the resource directory, only for Flisk's default Vite scaffold. */
+  viteConfig?: string;
+}
+
+/**
+ * A vercel.json for one frontend resource, read by Vercel when the resource directory is the project Root Directory.
+ * Every key is in https://openapi.vercel.sh/vercel.json. The file holds no env name or value.
+ */
+export function buildVercelFiles(
+  repoRoot: string,
+  resource: Resource,
+  options: RenderOptions = {},
+): VercelFiles {
+  const warn = (message: string) => options.warn?.(`${resource.name}: ${message}`);
+  if (resource.type !== "frontend") {
+    const what = resource.type ? `a ${resource.type}` : "a resource with no appType";
+    throw new ExportError(
+      `Resource "${resource.name}" is ${what}; the Vercel export only covers frontend resources, which build to a web app`,
+      [...otherExportHints(resource), 'Set appType to "frontend" in its service.json if it is one'],
+    );
+  }
+  const pkg = readPackageJson(resource.path);
+  if (!pkg) {
+    throw new ExportError(
+      `Resource "${resource.name}" has no readable package.json, so there is nothing for Vercel to build`,
+      ["Add a package.json to the resource directory"],
+    );
+  }
+
+  const hasBuild = typeof pkg.scripts.build === "string";
+  const buildScripts = new Set<string>();
+  collectScriptWithHooks(pkg.scripts, "build", [], buildScripts);
+  const buildTexts = [...buildScripts].map((name) => String(pkg.scripts[name]));
+  const isVite =
+    "vite" in pkg.dependencies && !VITE_META_FRAMEWORKS.some((n) => n in pkg.dependencies);
+  const scaffold = SCAFFOLD_BUILD.exec(String(pkg.scripts.build ?? ""));
+  const guarded = SCAFFOLD_GUARD.test(String(pkg.scripts.prebuild ?? ""));
+  const generated = [...buildScripts].find(
+    (name) =>
+      String(pkg.scripts[name]).includes(".autogenerated/") &&
+      !(scaffold && (name === "build" || (name === "prebuild" && guarded))),
+  );
+  const refuse = (what: string) =>
+    new ExportError(
+      `Resource "${resource.name}" ${what}, which only \`flisk up\` writes and git ignores, so the build would fail on Vercel`,
+      [
+        "Commit your own vite.config.ts (and any other file the build needs) outside .autogenerated/",
+        'Then point the script at it, for example "build": "vite build", and run this export again',
+      ],
+    );
+  if (generated) throw refuse(`script "${generated}" uses .autogenerated/`);
+
+  let plugin: (typeof FRAMEWORK_PLUGINS)[string] | undefined;
+  if (scaffold) {
+    const file = usesGeneratedFiles(resource.path);
+    if (file) throw refuse(`file "${file}" uses .autogenerated/`);
+    const framework = resource.config.framework ?? "react";
+    if (typeof framework === "string" && Object.hasOwn(FRAMEWORK_PLUGINS, framework)) {
+      plugin = FRAMEWORK_PLUGINS[framework];
+    }
+    if (!plugin || !isVite) {
+      throw refuse(
+        `builds with ${GENERATED_BUILD_CONFIG} but is not a Vite app with a known service.json framework`,
+      );
+    }
+    if (plugin.name && !(plugin.name in pkg.dependencies)) {
+      warn(`${VERCEL_VITE_CONFIG} imports ${plugin.name}, which package.json does not list.`);
+    }
+  }
+
+  // Flisk git-ignores the root package.json and lock files it writes, so Vercel never sees those.
+  const workspace = workspaceRootOf(repoRoot, resource.path, isCommittable);
+  // A workspace member usually has no lock file of its own: the package manager is the workspace root's.
+  const ownsChoice =
+    pkg.packageManager !== undefined ||
+    [
+      "bun.lock",
+      "bun.lockb",
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+    ].some((file) => isCommittable(join(resource.path, file)));
+  const pmDir = workspace && !ownsChoice ? workspace : resource.path;
+  const pmPkg = pmDir === resource.path ? pkg : (readPackageJson(pmDir) ?? pkg);
+
+  const config: Record<string, unknown> = { $schema: "https://openapi.vercel.sh/vercel.json" };
+  if (isVite) config.framework = "vite";
+
+  const other = otherPackageManager(pmDir, pmPkg);
+  let pm: string;
+  if (other) {
+    pm = other;
+    warn(
+      `uses ${other}, so ${scaffold ? "installCommand is" : "installCommand and buildCommand are"} left out for Vercel to detect from the lock file.`,
+    );
+  } else {
+    const commands: string[] = [];
+    if (hasBuild) collectScriptWithHooks(pkg.scripts, "build", commands, new Set());
+    pm = selectPackageManager(pmDir, pmPkg, commands, isCommittable);
+    if (pm === "bun") {
+      // Vercel's documented way to pin the Bun release that installs; only an exact version can be written.
+      const pinned = /^bun@(\d+\.\d+\.\d+)(?:\+.*)?$/.exec(pmPkg.packageManager ?? "")?.[1];
+      const install = pinned ? `bunx bun@${pinned} install` : "bun install";
+      // In a workspace Bun reads only the root's lock file; a member's own would make a frozen install fail.
+      const locked = hasBunLockfile(workspace ?? pmDir, isCommittable);
+      config.installCommand = locked ? `${install} --frozen-lockfile` : install;
+    } else {
+      config.installCommand = "npm install";
+    }
+    if (hasBuild) config.buildCommand = `${pm} run build`;
+  }
+  if (scaffold) {
+    // The binaries are run directly, so the guard that waits for `flisk up` does not. Other hooks still run.
+    const exec = { bun: "bunx", npm: "npx", pnpm: "pnpm exec", yarn: "yarn" }[pm];
+    config.buildCommand = [
+      typeof pkg.scripts.prebuild === "string" && !guarded ? `${pm} run prebuild` : undefined,
+      scaffold[1] ? `${exec} ${scaffold[1]}` : undefined,
+      `${exec} vite build --config ${VERCEL_VITE_CONFIG}`,
+      typeof pkg.scripts.postbuild === "string" ? `${pm} run postbuild` : undefined,
+    ]
+      .filter(Boolean)
+      .join(" && ");
+  }
+
+  if (isVite) {
+    config.outputDirectory = "dist";
+    // The scaffold build reads only VERCEL_VITE_CONFIG, so another Vite config does not matter there.
+    const configs = (scaffold ? [] : VITE_CONFIGS)
+      .map((file) => join(resource.path, file))
+      .filter((file) => existsSync(file))
+      .map((file) => readFileSync(file, "utf-8"));
+    const customised = [String(pkg.scripts.build ?? ""), ...configs].some((text) =>
+      /\boutDir\b|\broot\s*:/.test(text),
+    );
+    const bases = nonRootBases(buildTexts, configs);
+    if (bases.length > 0) {
+      warn(
+        `Vite base is ${bases.map(quote).join(", ")}, not "/". Vercel serves "dist" from the site root, so asset URLs may not resolve; set base to "/" or adjust vercel.json.`,
+      );
+    }
+    if (customised) {
+      warn('the Vite config or build script sets outDir or root; check outputDirectory "dist".');
+    }
+    if (existsSync(join(resource.path, "index.html"))) {
+      // Vercel serves existing files first, so this only catches client-side routes.
+      config.rewrites = [{ source: "/(.*)", destination: "/index.html" }];
+    } else {
+      warn("no index.html in the resource directory, so no SPA rewrite was written.");
+    }
+  } else {
+    warn(
+      "not a plain Vite app, so framework, outputDirectory and SPA rewrites are left out. Check what Vercel detects.",
+    );
+  }
+
+  if (dockerBuildOf(resource)) warn("Vercel does not use the Dockerfile for this build.");
+  // Looked up on disk, ignored or not, so a dependency on a sibling package is still reported.
+  const onDisk = workspaceRootOf(repoRoot, resource.path);
+  const members = new Set(onDisk ? packageNamesUnder(onDisk) : []);
+  const local = Object.entries(pkg.dependencies)
+    .filter(
+      ([name, spec]) =>
+        members.has(name) ||
+        (typeof spec === "string" && /^(workspace|file|link|portal):/.test(spec)),
+    )
+    .map(([name]) => name);
+  if (local.length > 0 && onDisk && !workspace) {
+    warn(
+      `depends on workspace or local packages (local dependencies: ${local.join(", ")}), but git ignores the workspace root, so Vercel cannot resolve them. Commit the root package.json and lock file.`,
+    );
+  } else if (local.length > 0) {
+    warn(
+      `depends on workspace or local packages (local dependencies: ${local.join(", ")}). Keep "Include source files outside of the Root Directory in the Build Step" on, and check that those packages are built.`,
+    );
+  }
+  const dependsOn = vercelDependsOnNames(resource);
+  if (dependsOn.length > 0) {
+    warn(
+      `dependsOn ${dependsOn.join(", ")} is not part of the Vercel project. Deploy those separately and point this app at them.`,
+    );
+  }
+  return {
+    vercelJson: `${JSON.stringify(config, null, 2)}\n`,
+    viteConfig: plugin && viteConfigText(plugin),
+  };
+}
+
+/** The file name of the committed Vite config that replaces the generated one on Netlify. */
+export const NETLIFY_VITE_CONFIG = "vite.config.netlify.mjs";
+
+export interface NetlifyFiles {
+  netlifyToml: string;
+  viteConfig?: string;
+}
+
+// The checks are the Vercel ones; only the platform's own words differ.
+function forNetlify(text: string): string {
+  return text
+    .replaceAll(VERCEL_VITE_CONFIG, NETLIFY_VITE_CONFIG)
+    .replaceAll("flisk export vercel", "flisk export netlify")
+    .replaceAll("vercel.json", "netlify.toml")
+    .replaceAll("outputDirectory", "publish")
+    .replaceAll("installCommand and buildCommand are", "the build command is")
+    .replaceAll("installCommand is", "the install step is")
+    .replaceAll("Root Directory", "base directory")
+    .replace(/Keep "Include source files[^,]*, and check/, "Check")
+    .replaceAll("Vercel", "Netlify");
+}
+
+/**
+ * A netlify.toml for one frontend resource, read by Netlify when the resource directory is the base directory.
+ * Netlify installs dependencies itself (npm unless a lock file says otherwise), so no install command is written.
+ */
+export function buildNetlifyFiles(
+  repoRoot: string,
+  resource: Resource,
+  options: RenderOptions = {},
+): NetlifyFiles {
+  let files: VercelFiles;
+  try {
+    files = buildVercelFiles(repoRoot, resource, {
+      warn: (message) => options.warn?.(forNetlify(message)),
+    });
+  } catch (error) {
+    if (!(error instanceof ExportError)) throw error;
+    throw new ExportError(forNetlify(error.message), error.hints.map(forNetlify));
+  }
+  const config = JSON.parse(files.vercelJson) as {
+    installCommand?: string;
+    buildCommand?: string;
+    outputDirectory?: string;
+    rewrites?: unknown;
+  };
+  let command = config.buildCommand && forNetlify(config.buildCommand);
+  // Without a committed Bun lock file Netlify installs with npm and may not provide Bun at all.
+  if (command && !config.installCommand?.endsWith("--frozen-lockfile")) {
+    command = command.replace(/\bbunx /g, "npx ").replace(/\bbun run /g, "npm run ");
+  }
+  const lines = ["# Written by `flisk export netlify`. Nothing was deployed."];
+  const build = [
+    command && `  command = ${JSON.stringify(command)}`,
+    config.outputDirectory && `  publish = ${JSON.stringify(config.outputDirectory)}`,
+  ].filter(Boolean) as string[];
+  if (build.length > 0) lines.push("", "[build]", ...build);
+  if (config.rewrites) {
+    // Netlify serves existing files first, so this only catches client-side routes.
+    lines.push("", "[[redirects]]", '  from = "/*"', '  to = "/index.html"', "  status = 200");
+  }
+  return {
+    netlifyToml: `${lines.join("\n")}\n`,
+    viteConfig: files.viteConfig && forNetlify(files.viteConfig),
+  };
 }
