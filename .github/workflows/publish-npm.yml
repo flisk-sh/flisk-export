@@ -22,7 +22,7 @@ concurrency:
 jobs:
   # Publish only when every check on the tagged commit is green.
   release-gate:
-    uses: flisk-sh/.github/.github/workflows/release-gate.yml@b5eeea945364038cd2143e9676b77fc9af293dfa # v1.4.0
+    uses: flisk-sh/.github/.github/workflows/release-gate.yml@f4a7cf54a888162729b0710bfbc54e92b0128c80 # v1.5.0
     permissions:
       contents: read
       checks: read
