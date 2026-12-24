@@ -85,14 +85,14 @@ function envKeys(resource: Resource): string[] {
 export function envVarNames(resource: Resource): string[] {
   return envKeys(resource)
     .filter((name) => ENV_NAME.test(name))
-    .sort();
+    .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0));
 }
 
 /** The env names that are not valid variable names and so are left out of the export (the CLI warns about them). */
 export function skippedEnvNames(resource: Resource): string[] {
   return envKeys(resource)
     .filter((name) => !ENV_NAME.test(name))
-    .sort();
+    .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0));
 }
 
 /** The name of one dependsOn entry: the string itself, or `name` of a `{ name, condition }` object. */
