@@ -205,7 +205,9 @@ function serviceLines(
   const values = new Map<string, string>();
   for (const key of strings(record(c.secrets).required)) values.set(key, `\${${key}}`);
   for (const [key, value] of Object.entries(env)) values.set(key, String(value));
-  const envNames = [...values.keys()].filter((k) => ENV_NAME.test(k)).sort();
+  const envNames = [...values.keys()]
+    .filter((k) => ENV_NAME.test(k))
+    .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0));
   if (envNames.length > 0) {
     lines.push("    environment:");
     for (const key of envNames) lines.push(`      ${key}: ${q(values.get(key) ?? "")}`);
@@ -736,7 +738,9 @@ export function buildCompose(
     ...(models.size > 0
       ? [
           "models:",
-          ...[...models].sort().flatMap(([n, m]) => [`  ${n}:`, `    model: ${q(m)}`]),
+          ...[...models]
+            .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0))
+            .flatMap(([n, m]) => [`  ${n}:`, `    model: ${q(m)}`]),
           "",
         ]
       : []),
