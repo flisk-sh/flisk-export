@@ -27,13 +27,13 @@
     "test:scripts": "node --test scripts/*.test.mjs"
   },
   "dependencies": {
-    "commander": "^15.0.0"
+    "commander": "^15.1.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "~2.5.15",
-    "@types/node": "^22.0.0",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.0"
+    "@biomejs/biome": "~2.6.11",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   },
   "publishConfig": {
     "access": "public"
