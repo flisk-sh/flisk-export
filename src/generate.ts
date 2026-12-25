@@ -614,15 +614,13 @@ function renderService(
   }
   const port = isStatic ? undefined : servicePort(resource);
   // Render routes traffic to $PORT (10000 by default), so a service listening on its own port needs PORT set.
-  const names = [...new Set([...envVarNames(resource), ...requiredSecretNames(resource)])]
-    .sort()
+  const declared = new Set([...envVarNames(resource), ...requiredSecretNames(resource)]);
+  if (readsDatabaseUrl(resource, dataNames)) declared.add("DATABASE_URL");
+  const names = [...declared]
     .filter(
       (name) => (port === undefined || name !== "PORT") && (!bunVersion || name !== "BUN_VERSION"),
-    );
-  if (readsDatabaseUrl(resource, dataNames) && !names.includes("DATABASE_URL")) {
-    names.push("DATABASE_URL");
-    names.sort((a, b) => a.localeCompare(b));
-  }
+    )
+    .sort((a, b) => a.localeCompare(b));
   const hasEnvVars = port !== undefined || bunVersion !== null || names.length > 0;
   if (hasEnvVars) {
     lines.push("    envVars:");

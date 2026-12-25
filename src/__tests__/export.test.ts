@@ -263,6 +263,32 @@ describe("flisk-export render", () => {
     }
   });
 
+  it.each([
+    ["without", [], ["apple_KEY", "Mango_KEY", "zebra_KEY"]],
+    ["with", ["postgres"], ["apple_KEY", "DATABASE_URL", "Mango_KEY", "zebra_KEY"]],
+  ])("orders mixed-case env names the same way %s DATABASE_URL", async (_, dependsOn, expected) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-order-"));
+    try {
+      writeFiles(root, {
+        ".flisk/project.json": "{}",
+        "services/a/service.json": service({
+          appName: "a",
+          appType: "backend",
+          dependsOn,
+          env: { zebra_KEY: "1", apple_KEY: "2" },
+          secrets: { required: ["Mango_KEY"] },
+        }),
+        "services/a/Dockerfile": "FROM node:22\n",
+      });
+      const result = await run(["render", "--dry-run"], root);
+      expect(result.status).toBe(0);
+      const keys = [...result.stdout.matchAll(/- key: (\w+)/g)].map((match) => match[1]);
+      expect(keys).toEqual(expected);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("renders an image-only resource as runtime: image with no build paths", async () => {
     const root = exportProject();
     writeFiles(root, {
