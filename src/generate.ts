@@ -88,6 +88,14 @@ export function envVarNames(resource: Resource): string[] {
     .sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0));
 }
 
+/** Required environment-variable secrets from service.json, never their values. */
+function requiredSecretNames(resource: Resource): string[] {
+  const required = record(resource.config.secrets).required;
+  return (Array.isArray(required) ? required : []).filter(
+    (name): name is string => typeof name === "string" && ENV_NAME.test(name),
+  );
+}
+
 /** The env names that are not valid variable names and so are left out of the export (the CLI warns about them). */
 export function skippedEnvNames(resource: Resource): string[] {
   return envKeys(resource)
@@ -606,13 +614,13 @@ function renderService(
   }
   const port = isStatic ? undefined : servicePort(resource);
   // Render routes traffic to $PORT (10000 by default), so a service listening on its own port needs PORT set.
-  const names = envVarNames(resource).filter(
-    (name) => (port === undefined || name !== "PORT") && (!bunVersion || name !== "BUN_VERSION"),
-  );
-  if (readsDatabaseUrl(resource, dataNames) && !names.includes("DATABASE_URL")) {
-    names.push("DATABASE_URL");
-    names.sort((a, b) => a.localeCompare(b));
-  }
+  const declared = new Set([...envVarNames(resource), ...requiredSecretNames(resource)]);
+  if (readsDatabaseUrl(resource, dataNames)) declared.add("DATABASE_URL");
+  const names = [...declared]
+    .filter(
+      (name) => (port === undefined || name !== "PORT") && (!bunVersion || name !== "BUN_VERSION"),
+    )
+    .sort((a, b) => a.localeCompare(b));
   const hasEnvVars = port !== undefined || bunVersion !== null || names.length > 0;
   if (hasEnvVars) {
     lines.push("    envVars:");
@@ -856,11 +864,9 @@ function vercelDependsOnNames(resource: Resource): string[] {
 
 /** The names to set in the Vercel project: service.json `env` and `secrets.required`. Never a value. */
 export function vercelEnvNames(resource: Resource): string[] {
-  const required = record(resource.config.secrets).required;
-  const secrets = (Array.isArray(required) ? required : []).filter(
-    (name): name is string => typeof name === "string" && ENV_NAME.test(name),
+  return [...new Set([...envVarNames(resource), ...requiredSecretNames(resource)])].sort((x, y) =>
+    x.localeCompare(y),
   );
-  return [...new Set([...envVarNames(resource), ...secrets])].sort((x, y) => x.localeCompare(y));
 }
 
 /** The other export that accepts this resource, if any: neither render nor wrangler takes a type outside EXPORTABLE_TYPES. */

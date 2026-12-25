@@ -229,6 +229,66 @@ describe("flisk-export render", () => {
     expect(yaml).not.toContain(SECRET);
   });
 
+  it("exports required secret names to Render without copying values or duplicating env vars", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-secrets-"));
+    try {
+      writeFiles(root, {
+        ".flisk/project.json": "{}",
+        "services/a/service.json": service({
+          appName: "a",
+          appType: "backend",
+          port: 4201,
+          env: { ALREADY_PRESENT: SECRET },
+          secrets: {
+            required: ["MISSING_EXPORT_SECRET", "ALREADY_PRESENT", "PORT", "BAD-NAME", 123],
+            optional: ["OPTIONAL_EXPORT_SECRET"],
+          },
+        }),
+        "services/a/Dockerfile": "FROM node:22\n",
+        ".env": `MISSING_EXPORT_SECRET=${SECRET}\n`,
+      });
+      const result = await run(["render", "--dry-run"], root);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('      - key: PORT\n        value: "4201"');
+      expect(result.stdout).toContain("      - key: MISSING_EXPORT_SECRET\n        sync: false");
+      expect(result.stdout).toContain("      - key: ALREADY_PRESENT\n        sync: false");
+      expect(result.stdout.match(/- key: ALREADY_PRESENT\b/g)).toHaveLength(1);
+      expect(result.stdout.match(/- key: PORT\b/g)).toHaveLength(1);
+      expect(result.stdout).not.toContain("OPTIONAL_EXPORT_SECRET");
+      expect(result.stdout).not.toContain("BAD-NAME");
+      expect(result.stdout).not.toContain(SECRET);
+      expect(fs.existsSync(path.join(root, "render.yaml"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["without", [], ["apple_KEY", "Mango_KEY", "zebra_KEY"]],
+    ["with", ["postgres"], ["apple_KEY", "DATABASE_URL", "Mango_KEY", "zebra_KEY"]],
+  ])("orders mixed-case env names the same way %s DATABASE_URL", async (_, dependsOn, expected) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-order-"));
+    try {
+      writeFiles(root, {
+        ".flisk/project.json": "{}",
+        "services/a/service.json": service({
+          appName: "a",
+          appType: "backend",
+          dependsOn,
+          env: { zebra_KEY: "1", apple_KEY: "2" },
+          secrets: { required: ["Mango_KEY"] },
+        }),
+        "services/a/Dockerfile": "FROM node:22\n",
+      });
+      const result = await run(["render", "--dry-run"], root);
+      expect(result.status).toBe(0);
+      const keys = [...result.stdout.matchAll(/- key: (\w+)/g)].map((match) => match[1]);
+      expect(keys).toEqual(expected);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("renders an image-only resource as runtime: image with no build paths", async () => {
     const root = exportProject();
     writeFiles(root, {
