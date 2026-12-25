@@ -51,7 +51,7 @@ function expectRenderBlock(
     `    startCommand: "${opts.startCommand}"`,
   ];
   if (opts.bunVersion !== undefined || opts.port !== undefined) {
-    lines.push('    healthCheckPath: "/health"', "    envVars:");
+    lines.push("    envVars:");
     if (opts.bunVersion !== undefined) {
       lines.push("      - key: BUN_VERSION", `        value: "${opts.bunVersion}"`);
     }
@@ -196,7 +196,6 @@ describe("flisk-export render", () => {
         '    rootDir: "services/api/edge"',
         '    buildCommand: "npm install"',
         '    startCommand: "npm start"',
-        '    healthCheckPath: "/health"',
         "    envVars:",
         "      - key: API_TOKEN",
         "        sync: false",
@@ -219,7 +218,6 @@ describe("flisk-export render", () => {
         '    rootDir: "services/api/helper"',
         '    buildCommand: "npm install && npm run build"',
         '    startCommand: "npm start"',
-        '    healthCheckPath: "/health"',
         "    envVars:",
         "      - key: PORT",
         '        value: "4801"',
@@ -318,6 +316,50 @@ describe("flisk-export render", () => {
     expect(result.stdout).not.toContain("dockerContext");
     expect(result.stdout).not.toContain("rootDir");
     expect(result.stdout).not.toContain("buildCommand");
+  });
+
+  it("exports a database, a broker and a service without a public route as private services", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "flisk-export-private-"));
+    const image = (appName: string, config: Record<string, unknown>) =>
+      service({ appName, appType: "bring-your-own", ...config });
+    writeFiles(root, {
+      ".flisk/project.json": "{}",
+      // From `flisk import` of a Compose file with redis:7.
+      "s/cache/service.json": image("cache", {
+        image: "redis:7",
+        port: 6379,
+        exposeViaProxy: false,
+      }),
+      "s/pg/service.json": image("pg", {
+        image: "registry.example.com:5000/library/postgres:18-alpine",
+        params: { POSTGRES_PASSWORD: SECRET },
+        volumes: [{ source: "pg-data", target: "/var/lib/postgresql" }],
+      }),
+      "s/hidden/service.json": image("hidden", {
+        image: "nginx",
+        exposeViaProxy: false,
+        healthCheckPath: "/up",
+      }),
+      "s/ui/service.json": image("ui", { image: "nginx", healthCheck: { path: "/ok" } }),
+      "s/plain/service.json": image("plain", { image: "nginx" }),
+    });
+    const result = await run(["render", "--dry-run"], root);
+    expect(result.status).toBe(0);
+    const types = Object.fromEntries(
+      [...result.stdout.matchAll(/- type: (\w+)\n {4}name: "([^"]+)"/g)].map((m) => [m[2], m[1]]),
+    );
+    expect(types).toEqual({
+      cache: "pserv",
+      pg: "pserv",
+      hidden: "pserv",
+      ui: "web",
+      plain: "web",
+    });
+    // Only a path that service.json names, and only on a web service.
+    expect(result.stdout.match(/healthCheckPath: .*/g)).toEqual(['healthCheckPath: "/ok"']);
+    expect(result.stdout).toContain("- key: POSTGRES_PASSWORD\n        sync: false");
+    expect(result.stdout + result.stderr).not.toContain(SECRET);
+    expect(result.stderr).toContain("pg: its volumes are not in render.yaml");
   });
 
   it("refuses an image reference that still has Compose variables", async () => {
