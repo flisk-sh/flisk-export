@@ -1092,6 +1092,12 @@ describe("flisk-export compose of a project from flisk create", () => {
     }
   });
 
+  it("exports a service with an image, whatever Dockerfile lies in its folder", () => {
+    const root = project({});
+    addFile(root, "x/Dockerfile", "FROM demo-bun-l4\n");
+    expect(buildCompose(root, [res(MYSQL, path.join(root, "x"))])).toContain('image: "mysql:8.4"');
+  });
+
   it("keeps a service name with a line break inside the header comment", () => {
     const text = buildCompose("/p", [
       res(MYSQL),

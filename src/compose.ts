@@ -103,7 +103,9 @@ export function composeSkipReason(resource: Resource): string | undefined {
   }
   const docker = dockerBuildOf(resource);
   if (docker) {
-    const golden = GOLDEN_FROM.exec(readFileSync(docker.dockerfile, "utf-8"));
+    // With an image, nothing has to be built.
+    const golden =
+      imageOf(resource) === undefined && GOLDEN_FROM.exec(readFileSync(docker.dockerfile, "utf-8"));
     return golden
       ? `its Dockerfile builds FROM ${golden[1]}, a Flisk image that only exists on a computer that ran flisk up`
       : undefined;
