@@ -41,8 +41,27 @@ const SKIPPED_TYPE_ADVICE: Record<string, string> = {
   worker: "add it as a Render background worker (type: worker)",
 };
 
-/** Health check path a service gets when service.json sets none (the same default the Flisk healthcheck uses). */
-export const DEFAULT_HEALTH_CHECK_PATH = "/health";
+/** Images and Flisk frameworks that are a database, cache or message broker: they answer their own protocol, not HTTP. */
+const DATA_SERVERS: ReadonlySet<string> = new Set([
+  "cassandra",
+  "clickhouse",
+  "clickhouse-server",
+  "kafka",
+  "mariadb",
+  "memcached",
+  "mongo",
+  "mongodb",
+  "mysql",
+  "nats",
+  "pgvector",
+  "postgis",
+  "postgres",
+  "postgresql",
+  "rabbitmq",
+  "redis",
+  "timescaledb",
+  "valkey",
+]);
 
 /** Candidate Worker entry points, relative to the resource directory, tried in order when package.json has no main. */
 export const WORKER_ENTRY_CANDIDATES: readonly string[] = [
@@ -75,13 +94,21 @@ export function deployName(name: string): string {
   return dashed.slice(start, end) || "service";
 }
 
-function envKeys(resource: Resource): string[] {
-  const env = resource.config.env;
-  if (!env || typeof env !== "object" || Array.isArray(env)) return [];
-  return Object.keys(env);
+/** The non-secret settings in service.json `params`, or `envVars`, its older name (as the Flisk CLI reads them). */
+export function paramsOf(config: Record<string, unknown>): Record<string, unknown> {
+  return record("params" in config ? config.params : config.envVars);
 }
 
-/** The environment variable names a service declares in service.json `env`. Values are never read out. */
+function envKeys(resource: Resource): string[] {
+  return [
+    ...new Set([
+      ...Object.keys(paramsOf(resource.config)),
+      ...Object.keys(record(resource.config.env)),
+    ]),
+  ];
+}
+
+/** The environment variable names a service declares in service.json `env` and `params`. Values are never read out. */
 export function envVarNames(resource: Resource): string[] {
   return envKeys(resource)
     .filter((name) => ENV_NAME.test(name))
@@ -128,7 +155,7 @@ export function dependsOnNames(config: Record<string, unknown>): string[] {
 }
 
 /** The names of the project's data resources, which a service can name in dependsOn. */
-function dataResourceNames(resources: readonly Resource[]): ReadonlySet<string> {
+export function dataResourceNames(resources: readonly Resource[]): ReadonlySet<string> {
   const names = new Set<string>();
   for (const resource of resources) {
     if (resource.type !== undefined && DATA_RESOURCE_TYPES.includes(resource.type)) {
@@ -142,7 +169,7 @@ function dataResourceNames(resources: readonly Resource[]): ReadonlySet<string> 
  * True when the service names a data resource or the shared Postgres in dependsOn, which is when the Flisk runtime
  * hands it DATABASE_URL. The Blueprint lists the name so Render asks for the value; nothing here derives a URL.
  */
-function readsDatabaseUrl(resource: Resource, dataNames: ReadonlySet<string>): boolean {
+export function readsDatabaseUrl(resource: Resource, dataNames: ReadonlySet<string>): boolean {
   return dependsOnNames(resource.config).some(
     (name) => dataNames.has(name) || SHARED_POSTGRES_NAMES.includes(name),
   );
@@ -191,7 +218,7 @@ export interface PackageJson {
   dependencies: Record<string, unknown>;
 }
 
-function record(value: unknown): Record<string, unknown> {
+export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
@@ -218,7 +245,10 @@ export function readPackageJson(dir: string): PackageJson | null {
 }
 
 export function dockerBuildOf(resource: Resource): { context: string; dockerfile: string } | null {
-  const { buildContext, dockerfile: declared } = resource.config;
+  // `flisk create` writes build: { dockerfile, context }; the flat fields are the bring-your-own ones.
+  const build = record(resource.config.build);
+  const buildContext = resource.config.buildContext ?? build.context;
+  const declared = resource.config.dockerfile ?? build.dockerfile;
   const context = resolve(resource.path, typeof buildContext === "string" ? buildContext : ".");
   const dockerfile = resolve(context, typeof declared === "string" ? declared : "Dockerfile");
   return existsSync(dockerfile) ? { context, dockerfile } : null;
@@ -535,6 +565,29 @@ function extractBunVersion(pkg: PackageJson): string | null {
   return null;
 }
 
+/** The path service.json names for the HTTP health check, or undefined. */
+function healthCheckPathOf(resource: Resource): string | undefined {
+  const { healthCheck, healthCheckPath } = resource.config;
+  if (healthCheck === false || record(healthCheck).enabled === false) return undefined;
+  const path = record(healthCheck).path ?? healthCheckPath;
+  return typeof path === "string" && path ? path : undefined;
+}
+
+/**
+ * Whether only the other services may reach this one, so it becomes a Render private service: service.json turns the
+ * public route off, or it is a database or broker image, which answers no HTTP request.
+ */
+function isPrivateService(resource: Resource): boolean {
+  if (resource.type !== "bring-your-own") return false;
+  if (resource.config.exposeViaProxy === false) return true;
+  if (healthCheckPathOf(resource) !== undefined) return false;
+  const { framework } = resource.config;
+  const image = imageOf(resource)?.split("@")[0]?.split("/").pop()?.split(":")[0];
+  return [framework, image].some(
+    (name) => typeof name === "string" && DATA_SERVERS.has(name.toLowerCase()),
+  );
+}
+
 /** One service block of a Render Blueprint, indented for the `services:` list. */
 function renderService(
   repoRoot: string,
@@ -543,7 +596,11 @@ function renderService(
   warnings: string[],
 ): string[] {
   assertExportable(resource);
-  const lines = ["  - type: web", `    name: ${quote(deployName(resource.name))}`];
+  const isPrivate = isPrivateService(resource);
+  const lines = [
+    `  - type: ${isPrivate ? "pserv" : "web"}`,
+    `    name: ${quote(deployName(resource.name))}`,
+  ];
   const docker = dockerBuildOf(resource);
   const pkg = readPackageJson(resource.path);
   const image = imageOf(resource);
@@ -606,10 +663,12 @@ function renderService(
       ],
     );
   }
-  if (!isStatic) {
-    const health = resource.config.healthCheckPath;
-    lines.push(
-      `    healthCheckPath: ${quote(typeof health === "string" && health ? health : DEFAULT_HEALTH_CHECK_PATH)}`,
+  // Render checks the path of web services only, and one the service does not answer fails its deploy.
+  const health = isStatic || isPrivate ? undefined : healthCheckPathOf(resource);
+  if (health !== undefined) lines.push(`    healthCheckPath: ${quote(health)}`);
+  if (Array.isArray(resource.config.volumes) && resource.config.volumes.length > 0) {
+    warnings.push(
+      `${resource.name}: its volumes are not in render.yaml, so Render loses that data on every deploy; add a disk: to the service`,
     );
   }
   const port = isStatic ? undefined : servicePort(resource);

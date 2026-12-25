@@ -58,7 +58,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // A Sevalla cluster location such as eu-frankfurt-1: checked so it cannot add HCL.
 const LOCATION = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 // The local images `flisk up` builds as golden layers (`<base>-l1` .. `-l4`, no registry), which no registry holds.
-const GOLDEN_FROM =
+export const GOLDEN_FROM =
   /^FROM\s+(?:--platform=\S+\s+)?([a-z0-9._-]+-l[1-4](?:-[a-z]+)*)(?::\S+)?(?:\s|$)/im;
 const SCAFFOLD_DOCKERFILE = /^# Scaffolded by `flisk resource`/;
 
