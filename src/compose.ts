@@ -159,7 +159,9 @@ function publishedPort(
 function extraHostPorts(resource: Resource): number[] {
   const { extraPorts } = resource.config;
   return (Array.isArray(extraPorts) ? extraPorts : []).map(record).map((p) => {
-    if (typeof p.publish === "string") return Number(/(\d+)\}?$/.exec(p.publish)?.[1]);
+    // "127.0.0.1:${HTTPS_PORT:-8443}" ends in its default port.
+    if (typeof p.publish === "string")
+      return Number.parseInt(p.publish.split(/[:-]/).pop() ?? "", 10);
     return Number(p.hostPort ?? p.port);
   });
 }

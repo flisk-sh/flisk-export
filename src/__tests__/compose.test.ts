@@ -1123,11 +1123,18 @@ describe("flisk-export compose of a project from flisk create", () => {
     const image = (appName: string, more = {}) => res({ appName, image: "i", port: 80, ...more });
     const text = buildCompose(
       "/p",
-      [native, image("a", { extraPorts: [{ port: 80 }] }), image("b"), image("c", { port: 81 })],
+      [
+        native,
+        image("a", { extraPorts: [{ port: 80 }] }),
+        image("b"),
+        image("c", { port: 81 }),
+        image("d", { port: 82, extraPorts: [{ port: 9, publish: "127.0.0.1:${P:-82}" }] }),
+      ],
       { warn: (message) => warnings.push(message) },
     );
     expect(text.match(/127\.0\.0\.1:80:80/g)).toHaveLength(1);
     expect(text).toContain('- "127.0.0.1:81:81/tcp"');
+    expect(text).not.toContain(":82:82");
     expect(warnings).toContainEqual(
       expect.stringMatching(/^b: port 80 is not published, because a/),
     );
