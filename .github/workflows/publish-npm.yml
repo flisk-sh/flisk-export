@@ -3,7 +3,7 @@ name: Publish flisk-export to npm
 # Publishes @flisk-sh/flisk-export to npmjs.org. After the version tag is pushed, start it on main:
 #   gh workflow run publish-npm.yml --ref main -f tag=v0.14.0
 # It does not run on the tag itself: NPM_TOKEN is in the environment "npm", which only main can use (flisk-sh/secrets
-# ADR-0040), so nobody sets it here by hand and no other branch or tag can read it. Without the token, npm trusted
+# ADR-0041), so nobody sets it here by hand and no other branch or tag can read it. Without the token, npm trusted
 # publishing is used, which needs a Trusted Publisher on npmjs.com. Either way the package carries provenance.
 on:
   workflow_dispatch:
