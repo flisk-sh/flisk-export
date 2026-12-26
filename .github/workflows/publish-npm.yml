@@ -2,21 +2,25 @@ name: Publish flisk-export to npm
 
 # Publishes @flisk-sh/flisk-export to npmjs.org when a version tag is pushed:
 #   git tag v0.11.0 && git push origin v0.11.0
-# Uses npm trusted publishing (OIDC): no long-lived npm token lives in this repo, and the publish is attested
-# with provenance that names this repository's workflow and source.
-#
-# Owner setup required once: npmjs.com -> Packages -> @flisk-sh/flisk-export -> Settings -> Trusted Publisher ->
-# GitHub Actions -> organization "flisk-sh", repository "flisk-export", workflow filename "publish-npm.yml",
-# allowed action "npm publish". After that, delete the NPM_TOKEN secret from the organization or repository.
+# Signs in with the organization's NPM_TOKEN, as flisk-cli does. The secrets repository gives it to a repository whose
+# workflow on main reads it (flisk-sh/secrets ADR-0030), so nobody sets it here by hand. Without it, npm trusted
+# publishing is used, which needs a Trusted Publisher on npmjs.com. Either way the package carries provenance.
 on:
   push:
     tags: ["v*"]
+  # Publishes a tag that exists already, after a failed run. The steps come from main, the package from the tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to publish, such as v0.13.0
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: npm-publish-${{ github.ref_name }}
+  group: npm-publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -36,6 +40,8 @@ jobs:
       id-token: write # required for npm trusted publishing (OIDC)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -56,10 +62,12 @@ jobs:
 
       - name: Check tag version and pack package
         id: package
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          tag_version="${GITHUB_REF_NAME#v}"
+          tag_version="${TAG#v}"
           package_version="$(node -p "require('./package.json').version")"
           if [[ "$tag_version" != "$package_version" ]]; then
             echo "::error::Tag version '$tag_version' does not match package version '$package_version'."
@@ -110,6 +118,7 @@ jobs:
 
       - name: Publish to npm
         env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           PACKAGE_TARBALL: ${{ steps.package.outputs.tarball }}
           PACKAGE_VERSION: ${{ steps.package.outputs.version }}
         shell: bash
@@ -119,8 +128,13 @@ jobs:
             echo "@flisk-sh/flisk-export@$PACKAGE_VERSION is already published to npm, skipping."
             exit 0
           fi
-          # No NODE_AUTH_TOKEN: npm exchanges this workflow's OIDC identity for a short-lived publish token and
-          # attaches a provenance attestation for the public package.
+          # The same way as flisk-cli: the organization's NPM_TOKEN when this repository can read it, else trusted publishing.
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "Publishing with the NPM_TOKEN secret."
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          else
+            echo "No NPM_TOKEN secret: publishing with npm trusted publishing (OIDC)."
+          fi
           set +e
           npm publish "$PACKAGE_TARBALL" --access public --provenance 2>&1 | tee "$RUNNER_TEMP/publish.log"
           publish_status=${PIPESTATUS[0]}
