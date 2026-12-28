@@ -69,11 +69,11 @@ const CONDITIONS = new Set([
   "service_healthy",
   "service_completed_successfully",
 ]);
-/** `on-failure:N` with a retry limit from 1 to 100. */
 // The values Flisk accepts for the same keys (engine byo_container.star).
 const WORKING_DIR = /^\/[A-Za-z0-9_.@+/-]*$/;
 const HOSTNAME = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/;
 const PLATFORM = /^linux\/[a-z0-9_]+(\/v[0-9]+)?$/;
+/** `on-failure:N` with a retry limit from 1 to 100. */
 const RESTART_LIMIT = /^on-failure:([1-9][0-9]?|100)$/;
 /** A Compose duration such as 30s, 1m30s or 500ms. */
 const DURATION = /^(?:[0-9]+(?:\.[0-9]+)?(?:h|ms|us|m|s))+$/;
