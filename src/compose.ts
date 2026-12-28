@@ -70,6 +70,10 @@ const CONDITIONS = new Set([
   "service_completed_successfully",
 ]);
 /** `on-failure:N` with a retry limit from 1 to 100. */
+// The values Flisk accepts for the same keys (engine byo_container.star).
+const WORKING_DIR = /^\/[A-Za-z0-9_.@+/-]*$/;
+const HOSTNAME = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/;
+const PLATFORM = /^linux\/[a-z0-9_]+(\/v[0-9]+)?$/;
 const RESTART_LIMIT = /^on-failure:([1-9][0-9]?|100)$/;
 /** A Compose duration such as 30s, 1m30s or 500ms. */
 const DURATION = /^(?:[0-9]+(?:\.[0-9]+)?(?:h|ms|us|m|s))+$/;
@@ -531,6 +535,28 @@ function serviceLines(resource: Resource, outDir: string, context: Context): Bui
       );
     }
     lines.push(`    ${key}: [${value.map((part) => q(part as string)).join(", ")}]`);
+  }
+  for (const [key, composeKey, pattern, expected] of [
+    ["workingDir", "working_dir", WORKING_DIR, "an absolute path"],
+    ["hostname", "hostname", HOSTNAME, "a host name"],
+    ["platform", "platform", PLATFORM, "a Linux platform such as linux/amd64"],
+  ] as const) {
+    const value = container[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !pattern.test(value)) {
+      throw new ExportError(`${name}: ${key} ${JSON.stringify(value)} is not ${expected}`);
+    }
+    // A sidecar shares another service's network, and Compose refuses a host name there.
+    if (key === "hostname" && sidecarOf) {
+      throw new ExportError(`${name}: hostname does not apply to a sidecar (sidecarOf)`);
+    }
+    lines.push(`    ${composeKey}: ${q(value)}`);
+  }
+  if (container.tty !== undefined) {
+    if (typeof container.tty !== "boolean") {
+      throw new ExportError(`${name}: tty ${JSON.stringify(container.tty)} is not true or false`);
+    }
+    lines.push(`    tty: ${container.tty}`);
   }
   if (container.stopGracePeriod !== undefined) {
     const period = container.stopGracePeriod;
